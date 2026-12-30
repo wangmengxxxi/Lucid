@@ -131,6 +131,7 @@ class MemoryService:
         self,
         *,
         scope: Optional[str] = None,
+        scopes: Optional[Sequence[str]] = None,
         category: Optional[FactCategory] = None,
         entity: Optional[str] = None,
         keyword: Optional[str] = None,
@@ -139,6 +140,7 @@ class MemoryService:
     ) -> list[FactItem]:
         return await self._store.list_facts(
             scope=scope,
+            scopes=scopes,
             category=category,
             entity=entity,
             keyword=keyword,
@@ -172,8 +174,14 @@ class MemoryService:
     async def delete_fact(self, fact_id: str, *, actor: str = "user", reason: str = "") -> bool:
         return await self._store.delete_fact(fact_id, actor=actor, reason=reason)
 
-    async def list_conflicts(self, *, entity: Optional[str] = None) -> list[ConflictItem]:
-        return await self._store.list_conflicts(entity=entity)
+    async def list_conflicts(
+        self,
+        *,
+        entity: Optional[str] = None,
+        scope: Optional[str] = None,
+        scopes: Optional[Sequence[str]] = None,
+    ) -> list[ConflictItem]:
+        return await self._store.list_conflicts(entity=entity, scope=scope, scopes=scopes)
 
     async def resolve_conflict(
         self,
@@ -225,11 +233,14 @@ class MemoryService:
         self,
         *,
         scope: Optional[str] = None,
+        scopes: Optional[Sequence[str]] = None,
         status: Optional[EpisodeStatus] = EpisodeStatus.ACTIVE,
         entity: Optional[str] = None,
         limit: int = 50,
     ) -> list[EpisodeItem]:
-        return await self._store.list_episodes(scope=scope, status=status, entity=entity, limit=limit)
+        return await self._store.list_episodes(
+            scope=scope, scopes=scopes, status=status, entity=entity, limit=limit
+        )
 
     async def update_episode(
         self,
@@ -277,12 +288,14 @@ class MemoryService:
         query: str,
         *,
         scope: Optional[str] = None,
+        include_global: bool = True,
         recent_recall_ids: Iterable[str] = (),
         force_trigger: bool = False,
     ) -> MemoryRecallBundle:
         return await self._recall.recall_for_query(
             query,
             scope=scope,
+            include_global=include_global,
             recent_recall_ids=recent_recall_ids,
             force_trigger=force_trigger,
         )
@@ -292,22 +305,36 @@ class MemoryService:
         *,
         query: str,
         scope: Optional[str] = None,
+        include_global: bool = True,
         entity: Optional[str] = None,
         date_from: Optional[datetime] = None,
         date_to: Optional[datetime] = None,
         include_outdated: bool = False,
         limit: int = 8,
     ) -> MemorySearchResult:
-        bundle = await self._recall.recall_for_query(query, scope=scope, force_trigger=True)
+        bundle = await self._recall.recall_for_query(
+            query, scope=scope, include_global=include_global, force_trigger=True
+        )
         facts: list[ScoredFact] = bundle.facts
         if entity:
             ent_low = entity.strip().lower()
             facts = [sf for sf in facts if ent_low in sf.fact.entity.lower()]
 
+        clean_scope = scope.strip() if scope and scope.strip() else None
+        ep_scopes: Optional[list[str]] = None
+        preferred_scope: Optional[str] = None
+        if clean_scope:
+            if clean_scope == "global":
+                ep_scopes = ["global"]
+            else:
+                preferred_scope = clean_scope
+                ep_scopes = [clean_scope, "global"] if include_global else [clean_scope]
+
         query_embedding = await self._embedding.embed_text(query) if self._embedding.enabled else None
         episodes = await self._store.search_episodes(
             query=query,
-            scope=scope,
+            scopes=ep_scopes,
+            preferred_scope=preferred_scope,
             entities=[entity] if entity else (),
             date_from=date_from,
             date_to=date_to,

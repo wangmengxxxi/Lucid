@@ -144,9 +144,10 @@ async def delete_fact(fact_id: str, request: Request) -> ApiResponse[dict]:
 async def list_conflicts(
     request: Request,
     entity: Optional[str] = Query(default=None),
+    scope: Optional[str] = Query(default=None),
 ) -> ApiResponse[list[ConflictItem]]:
     svc = _get_memory_service(request)
-    return ApiResponse.ok(await svc.list_conflicts(entity=entity))
+    return ApiResponse.ok(await svc.list_conflicts(entity=entity, scope=scope))
 
 
 @router.post(
@@ -296,7 +297,15 @@ async def audit_memories(
 )
 async def trigger_consolidation(session_id: str, request: Request) -> ApiResponse[ConsolidationReport]:
     svc = _get_memory_service(request)
-    return ApiResponse.ok(await svc.consolidate_session(session_id))
+    scope = "global"
+    chat_svc = getattr(request.app.state, "chat_service", None)
+    if chat_svc is not None:
+        try:
+            sess = await chat_svc.get_session(session_id)
+            scope = sess.memory_scope
+        except Exception:
+            pass
+    return ApiResponse.ok(await svc.consolidate_session(session_id, scope=scope))
 
 
 # ---------- 大信息引用（Artifact）透明查看与保护 ----------

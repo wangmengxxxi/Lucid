@@ -84,6 +84,19 @@ def _decide_single_conflict(
     return "conflict"
 
 
+def _normalize_scopes(
+    scope: Optional[str] = None,
+    scopes: Optional[Sequence[str]] = None,
+) -> Optional[list[str]]:
+    """归一化单/多作用域筛选条件；返回 None 表示不限作用域。"""
+    if scopes is not None:
+        cleaned = list(dict.fromkeys(s.strip() for s in scopes if s and s.strip()))
+        return cleaned if cleaned else None
+    if scope and scope.strip():
+        return [scope.strip()]
+    return None
+
+
 def _score_episode_candidates(
     candidates: list[tuple[EpisodeItem, Optional[list[float]]]],
     *,
@@ -94,6 +107,7 @@ def _score_episode_candidates(
     date_to: Optional[datetime] = None,
     include_outdated: bool = False,
     limit: int = 10,
+    preferred_scope: Optional[str] = None,
 ) -> list[ScoredEpisode]:
     """统一情景记忆混合打分与排序（词法 + 可选向量 RRF + 实体加成 + 时间衰减 + 状态降权）。"""
     q_norm = query.strip()
@@ -187,6 +201,8 @@ def _score_episode_candidates(
         status_weight = 1.0 if ep.status == EpisodeStatus.ACTIVE else (0.72 if include_outdated else 0.45)
 
         final_score = round(min(1.0, fused_rel * recency_weight * imp_weight * status_weight), 4)
+        if preferred_scope and preferred_scope != "global" and ep.scope == preferred_scope:
+            final_score = round(min(1.0, final_score + 0.05), 4)
         scored.append(
             ScoredEpisode(
                 episode=ep,
@@ -231,6 +247,7 @@ class MemoryStore(Protocol):
         self,
         *,
         scope: Optional[str] = None,
+        scopes: Optional[Sequence[str]] = None,
         category: Optional[FactCategory] = None,
         entity: Optional[str] = None,
         keyword: Optional[str] = None,
@@ -253,11 +270,19 @@ class MemoryStore(Protocol):
 
     async def delete_fact(self, fact_id: str, *, actor: str = "user", reason: str = "") -> bool: ...
 
-    async def list_active_entities(self, *, scope: Optional[str] = None) -> list[str]: ...
+    async def list_active_entities(
+        self, *, scope: Optional[str] = None, scopes: Optional[Sequence[str]] = None
+    ) -> list[str]: ...
 
     # ---------- Conflicts ----------
 
-    async def list_conflicts(self, *, entity: Optional[str] = None) -> list[ConflictItem]: ...
+    async def list_conflicts(
+        self,
+        *,
+        entity: Optional[str] = None,
+        scope: Optional[str] = None,
+        scopes: Optional[Sequence[str]] = None,
+    ) -> list[ConflictItem]: ...
 
     async def create_conflict_proposal(
         self,
@@ -308,6 +333,7 @@ class MemoryStore(Protocol):
         self,
         *,
         scope: Optional[str] = None,
+        scopes: Optional[Sequence[str]] = None,
         status: Optional[EpisodeStatus] = EpisodeStatus.ACTIVE,
         entity: Optional[str] = None,
         limit: int = 50,
@@ -335,6 +361,8 @@ class MemoryStore(Protocol):
         *,
         query: str = "",
         scope: Optional[str] = None,
+        scopes: Optional[Sequence[str]] = None,
+        preferred_scope: Optional[str] = None,
         entities: Sequence[str] = (),
         date_from: Optional[datetime] = None,
         date_to: Optional[datetime] = None,
@@ -664,6 +692,7 @@ class PostgresMemoryStore:
         self,
         *,
         scope: Optional[str] = None,
+        scopes: Optional[Sequence[str]] = None,
         category: Optional[FactCategory] = None,
         entity: Optional[str] = None,
         keyword: Optional[str] = None,
@@ -677,9 +706,14 @@ class PostgresMemoryStore:
             params.append(status.value)
         else:
             clauses.append("status <> 'deleted'")
-        if scope:
-            clauses.append("scope = %s")
-            params.append(scope.strip())
+        scope_list = _normalize_scopes(scope, scopes)
+        if scope_list:
+            if len(scope_list) == 1:
+                clauses.append("scope = %s")
+                params.append(scope_list[0])
+            else:
+                clauses.append("scope = ANY(%s)")
+                params.append(scope_list)
         if category is not None:
             clauses.append("category = %s")
             params.append(category.value)
@@ -810,33 +844,53 @@ class PostgresMemoryStore:
                 )
         return True
 
-    async def list_active_entities(self, *, scope: Optional[str] = None) -> list[str]:
+    async def list_active_entities(
+        self, *, scope: Optional[str] = None, scopes: Optional[Sequence[str]] = None
+    ) -> list[str]:
+        scope_list = _normalize_scopes(scope, scopes)
         async with self._pool.connection() as conn:
-            if scope:
-                cur = await conn.execute(
-                    "SELECT DISTINCT entity FROM lucid_facts WHERE status = 'active' AND scope = %s",
-                    (scope,),
-                )
+            if scope_list:
+                if len(scope_list) == 1:
+                    cur = await conn.execute(
+                        "SELECT DISTINCT entity FROM lucid_facts WHERE status = 'active' AND scope = %s",
+                        (scope_list[0],),
+                    )
+                else:
+                    cur = await conn.execute(
+                        "SELECT DISTINCT entity FROM lucid_facts WHERE status = 'active' AND scope = ANY(%s)",
+                        (scope_list,),
+                    )
             else:
                 cur = await conn.execute("SELECT DISTINCT entity FROM lucid_facts WHERE status = 'active'")
             rows = await cur.fetchall()
         return [str(r["entity"]) for r in rows if r.get("entity")]
 
-    async def list_conflicts(self, *, entity: Optional[str] = None) -> list[ConflictItem]:
-        async with self._pool.connection() as conn:
-            if entity:
-                cur = await conn.execute(
-                    """
-                    SELECT * FROM lucid_facts
-                    WHERE status = 'pending_review' AND entity ILIKE %s
-                    ORDER BY created_at DESC
-                    """,
-                    (f"%{entity.strip()}%",),
-                )
+    async def list_conflicts(
+        self,
+        *,
+        entity: Optional[str] = None,
+        scope: Optional[str] = None,
+        scopes: Optional[Sequence[str]] = None,
+    ) -> list[ConflictItem]:
+        clauses = ["status = 'pending_review'"]
+        params: list[Any] = []
+        if entity:
+            clauses.append("entity ILIKE %s")
+            params.append(f"%{entity.strip()}%")
+        scope_list = _normalize_scopes(scope, scopes)
+        if scope_list:
+            if len(scope_list) == 1:
+                clauses.append("scope = %s")
+                params.append(scope_list[0])
             else:
-                cur = await conn.execute(
-                    "SELECT * FROM lucid_facts WHERE status = 'pending_review' ORDER BY created_at DESC"
-                )
+                clauses.append("scope = ANY(%s)")
+                params.append(scope_list)
+        where_sql = " AND ".join(clauses)
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                f"SELECT * FROM lucid_facts WHERE {where_sql} ORDER BY created_at DESC",
+                tuple(params),
+            )
             proposals = [self._row_to_fact(r) for r in await cur.fetchall()]
 
             result: list[ConflictItem] = []
@@ -891,11 +945,12 @@ class PostgresMemoryStore:
                     """
                     SELECT * FROM lucid_facts
                     WHERE status = 'pending_review'
+                      AND scope = %s
                       AND COALESCE(conflict_with, '') = COALESCE(%s, '')
                       AND LOWER(entity) = LOWER(%s) AND LOWER(key) = LOWER(%s) AND value = %s
                     LIMIT 1
                     """,
-                    (conflict_with, clean_entity, clean_key, clean_value),
+                    (clean_scope, conflict_with, clean_entity, clean_key, clean_value),
                 )
                 dup_row = await cur_dup.fetchone()
                 if dup_row:
@@ -1210,6 +1265,7 @@ class PostgresMemoryStore:
         self,
         *,
         scope: Optional[str] = None,
+        scopes: Optional[Sequence[str]] = None,
         status: Optional[EpisodeStatus] = EpisodeStatus.ACTIVE,
         entity: Optional[str] = None,
         limit: int = 50,
@@ -1221,9 +1277,14 @@ class PostgresMemoryStore:
             params.append(status.value)
         else:
             clauses.append("status <> 'deleted'")
-        if scope:
-            clauses.append("scope = %s")
-            params.append(scope.strip())
+        scope_list = _normalize_scopes(scope, scopes)
+        if scope_list:
+            if len(scope_list) == 1:
+                clauses.append("scope = %s")
+                params.append(scope_list[0])
+            else:
+                clauses.append("scope = ANY(%s)")
+                params.append(scope_list)
         if entity:
             clauses.append("(%s = ANY(entities) OR title ILIKE %s OR summary ILIKE %s)")
             params.extend([entity.strip(), f"%{entity.strip()}%", f"%{entity.strip()}%"])
@@ -1364,6 +1425,8 @@ class PostgresMemoryStore:
         *,
         query: str = "",
         scope: Optional[str] = None,
+        scopes: Optional[Sequence[str]] = None,
+        preferred_scope: Optional[str] = None,
         entities: Sequence[str] = (),
         date_from: Optional[datetime] = None,
         date_to: Optional[datetime] = None,
@@ -1373,9 +1436,14 @@ class PostgresMemoryStore:
     ) -> list[ScoredEpisode]:
         clauses = ["status <> 'deleted'"]
         params: list[Any] = []
-        if scope:
-            clauses.append("scope = %s")
-            params.append(scope.strip())
+        scope_list = _normalize_scopes(scope, scopes)
+        if scope_list:
+            if len(scope_list) == 1:
+                clauses.append("scope = %s")
+                params.append(scope_list[0])
+            else:
+                clauses.append("scope = ANY(%s)")
+                params.append(scope_list)
         if date_from is not None:
             clauses.append("event_time >= %s")
             params.append(date_from)
@@ -1442,6 +1510,7 @@ class PostgresMemoryStore:
             date_to=date_to,
             include_outdated=include_outdated,
             limit=limit,
+            preferred_scope=preferred_scope,
         )
 
     async def record_episode_access(self, episode_ids: Sequence[str]) -> None:
@@ -1963,6 +2032,7 @@ class InMemoryMemoryStore:
         self,
         *,
         scope: Optional[str] = None,
+        scopes: Optional[Sequence[str]] = None,
         category: Optional[FactCategory] = None,
         entity: Optional[str] = None,
         keyword: Optional[str] = None,
@@ -1972,13 +2042,15 @@ class InMemoryMemoryStore:
         out: list[FactItem] = []
         ent_q = entity.strip().lower() if entity else ""
         kw_q = keyword.strip().lower() if keyword else ""
+        scope_list = _normalize_scopes(scope, scopes)
+        scope_set = set(scope_list) if scope_list else None
         for item in self._facts.values():
             if status is not None:
                 if item.status != status:
                     continue
             elif item.status == FactStatus.DELETED:
                 continue
-            if scope and item.scope != scope.strip():
+            if scope_set is not None and item.scope not in scope_set:
                 continue
             if category is not None and item.category != category:
                 continue
@@ -2064,20 +2136,34 @@ class InMemoryMemoryStore:
         )
         return True
 
-    async def list_active_entities(self, *, scope: Optional[str] = None) -> list[str]:
+    async def list_active_entities(
+        self, *, scope: Optional[str] = None, scopes: Optional[Sequence[str]] = None
+    ) -> list[str]:
+        scope_list = _normalize_scopes(scope, scopes)
+        scope_set = set(scope_list) if scope_list else None
         entities = {
             f.entity
             for f in self._facts.values()
-            if f.status == FactStatus.ACTIVE and (scope is None or f.scope == scope)
+            if f.status == FactStatus.ACTIVE and (scope_set is None or f.scope in scope_set)
         }
         return sorted(entities)
 
-    async def list_conflicts(self, *, entity: Optional[str] = None) -> list[ConflictItem]:
+    async def list_conflicts(
+        self,
+        *,
+        entity: Optional[str] = None,
+        scope: Optional[str] = None,
+        scopes: Optional[Sequence[str]] = None,
+    ) -> list[ConflictItem]:
         ent_q = entity.strip().lower() if entity else ""
+        scope_list = _normalize_scopes(scope, scopes)
+        scope_set = set(scope_list) if scope_list else None
         proposals = [
             f
             for f in self._facts.values()
-            if f.status == FactStatus.PENDING_REVIEW and (not ent_q or ent_q in f.entity.lower())
+            if f.status == FactStatus.PENDING_REVIEW
+            and (not ent_q or ent_q in f.entity.lower())
+            and (scope_set is None or f.scope in scope_set)
         ]
         proposals.sort(key=lambda x: x.created_at, reverse=True)
         out: list[ConflictItem] = []
@@ -2124,6 +2210,7 @@ class InMemoryMemoryStore:
         for item in self._facts.values():
             if (
                 item.status == FactStatus.PENDING_REVIEW
+                and item.scope == clean_scope
                 and (item.conflict_with or "") == (conflict_with or "")
                 and item.entity.lower() == clean_entity.lower()
                 and item.key.lower() == clean_key.lower()
@@ -2370,11 +2457,14 @@ class InMemoryMemoryStore:
         self,
         *,
         scope: Optional[str] = None,
+        scopes: Optional[Sequence[str]] = None,
         status: Optional[EpisodeStatus] = EpisodeStatus.ACTIVE,
         entity: Optional[str] = None,
         limit: int = 50,
     ) -> list[EpisodeItem]:
         ent_q = entity.strip().lower() if entity else ""
+        scope_list = _normalize_scopes(scope, scopes)
+        scope_set = set(scope_list) if scope_list else None
         out: list[EpisodeItem] = []
         for ep in self._episodes.values():
             if status is not None:
@@ -2382,7 +2472,7 @@ class InMemoryMemoryStore:
                     continue
             elif ep.status == EpisodeStatus.DELETED:
                 continue
-            if scope and ep.scope != scope.strip():
+            if scope_set is not None and ep.scope not in scope_set:
                 continue
             if ent_q:
                 hay = f"{ep.title} {ep.summary} {' '.join(ep.entities)}".lower()
@@ -2470,6 +2560,8 @@ class InMemoryMemoryStore:
         *,
         query: str = "",
         scope: Optional[str] = None,
+        scopes: Optional[Sequence[str]] = None,
+        preferred_scope: Optional[str] = None,
         entities: Sequence[str] = (),
         date_from: Optional[datetime] = None,
         date_to: Optional[datetime] = None,
@@ -2477,10 +2569,12 @@ class InMemoryMemoryStore:
         limit: int = 10,
         query_embedding: Optional[list[float]] = None,
     ) -> list[ScoredEpisode]:
+        scope_list = _normalize_scopes(scope, scopes)
+        scope_set = set(scope_list) if scope_list else None
         candidates = [
             (ep, self._episode_embeddings.get(ep.episode_id))
             for ep in self._episodes.values()
-            if scope is None or ep.scope == scope.strip()
+            if scope_set is None or ep.scope in scope_set
         ]
         return _score_episode_candidates(
             candidates,
@@ -2491,6 +2585,7 @@ class InMemoryMemoryStore:
             date_to=date_to,
             include_outdated=include_outdated,
             limit=limit,
+            preferred_scope=preferred_scope,
         )
 
     async def record_episode_access(self, episode_ids: Sequence[str]) -> None:

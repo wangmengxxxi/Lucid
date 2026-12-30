@@ -402,12 +402,12 @@ def audit_memory_hygiene(
                     )
                 )
 
-    # 3. 同主体跨 Key 重复 / 冲突检查
-    by_entity: dict[str, list[FactItem]] = {}
+    # 3. 同作用域、同主体跨 Key 重复 / 冲突检查（严格按 scope 隔离，避免不同项目同名实体误报）
+    by_scope_entity: dict[tuple[str, str], list[FactItem]] = {}
     for fact in active_facts:
-        by_entity.setdefault(fact.entity.strip().lower(), []).append(fact)
+        by_scope_entity.setdefault((fact.scope or "global", fact.entity.strip().lower()), []).append(fact)
 
-    for ent_facts in by_entity.values():
+    for ent_facts in by_scope_entity.values():
         if len(ent_facts) < 2:
             continue
         for i in range(len(ent_facts)):
@@ -894,21 +894,31 @@ class MemoryConsolidator:
         if len(transcript) < 12:
             return report
 
+        clean_scope = scope.strip() or "global"
         raw_facts: list[dict[str, Any]] = []
         raw_episodes: list[dict[str, Any]] = []
         parsed_by_llm = False
 
         # 预先读取已有生效事实用于两处防噪：1) 注入提炼提示避免 LLM 重复改写；2) 入库前做同键/跨键/跨画像判重与冲突检测
-        existing_active_facts = await self._store.list_facts(
-            scope=scope,
-            status=FactStatus.ACTIVE,
-            limit=80,
-        )
-        existing_by_key: dict[tuple[str, str, str], list[FactItem]] = {}
-        existing_by_entity: dict[str, list[FactItem]] = {}
+        # 项目会话中同时加载 [项目, global]，既支持联系人写回 global，又能对照全局已有/已锁定事实防重复与防静默覆盖
+        if clean_scope != "global":
+            existing_active_facts = await self._store.list_facts(
+                scopes=[clean_scope, "global"],
+                status=FactStatus.ACTIVE,
+                limit=120,
+            )
+        else:
+            existing_active_facts = await self._store.list_facts(
+                scope="global",
+                status=FactStatus.ACTIVE,
+                limit=80,
+            )
+        existing_by_scope_key: dict[tuple[str, str, str, str], list[FactItem]] = {}
+        existing_by_scope_entity: dict[tuple[str, str], list[FactItem]] = {}
         for f in existing_active_facts:
-            existing_by_key.setdefault((f.category.value, f.entity.lower(), f.key.lower()), []).append(f)
-            existing_by_entity.setdefault(f.entity.lower(), []).append(f)
+            f_scope = f.scope or "global"
+            existing_by_scope_key.setdefault((f_scope, f.category.value, f.entity.lower(), f.key.lower()), []).append(f)
+            existing_by_scope_entity.setdefault((f_scope, f.entity.lower()), []).append(f)
 
         if self._llm_resolver is not None:
             try:
@@ -977,12 +987,22 @@ class MemoryConsolidator:
             except (TypeError, ValueError):
                 confidence = 0.8
             note = str(item.get("note") or "后台自动提炼").strip()[:300]
+            # 与显式工具 upsert_fact 的 auto 分流保持完全一致：项目会话中联系人归全局，其余归当前项目
+            target_scope = "global" if (clean_scope == "global" or category == FactCategory.CONTACT) else clean_scope
 
-            # 1a. 同键语义等价去重：避免对同一事实的措辞改写反复制造假冲突
-            same_key_facts = existing_by_key.get((category.value, entity.lower(), key.lower()), [])
-            if same_key_facts:
+            # 1a. 同键语义等价去重：同时对照目标作用域与全局作用域，避免对同一事实的措辞改写反复制造假冲突或重复落库
+            same_key_facts = existing_by_scope_key.get(
+                (target_scope, category.value, entity.lower(), key.lower()), []
+            )
+            global_same_key_facts = (
+                existing_by_scope_key.get(("global", category.value, entity.lower(), key.lower()), [])
+                if target_scope != "global"
+                else []
+            )
+            compare_same_key = [*same_key_facts, *global_same_key_facts]
+            if compare_same_key:
                 is_dup = False
-                for ex in same_key_facts:
+                for ex in compare_same_key:
                     if ex.value == value or _are_facts_equivalent_heuristic(ex.value, value, key=key):
                         is_dup = True
                         break
@@ -999,15 +1019,59 @@ class MemoryConsolidator:
                     logger.debug("跳过语义等价的重复事实提炼: %s.%s = %s", entity, key, value)
                     continue
 
-            # 1b. 同主体跨键查重与跨键冲突检测（防止 workspace_root vs workspace_whitelist 等同义异键漏检）
+            # 若项目内后台自动提炼出与「全局已锁定单值事实」矛盾的值，不静默写进项目私库，改为挂起冲突提案待人工确认
+            if target_scope != "global" and not same_key_facts and global_same_key_facts:
+                locked_global = next(
+                    (
+                        ex
+                        for ex in global_same_key_facts
+                        if ex.locked and ex.cardinality == FactCardinality.SINGLE
+                    ),
+                    None,
+                )
+                if locked_global is not None and cardinality == FactCardinality.SINGLE:
+                    conflict_note = f"与全局已锁定事实冲突（{locked_global.entity}.{locked_global.key}）：{note}"
+                    try:
+                        await self._store.create_conflict_proposal(
+                            entity=entity,
+                            key=key,
+                            value=value,
+                            category=category,
+                            scope=target_scope,
+                            source=FactSource.AUTO_EXTRACTED,
+                            confidence=max(0.1, min(1.0, confidence)),
+                            conflict_with=locked_global.fact_id,
+                            note=conflict_note[:300],
+                            source_session_id=session_id,
+                            source_run_id=run_id,
+                        )
+                        report.facts_conflicted += 1
+                    except ValueError:
+                        report.skipped_secrets += 1
+                    continue
+
+            # 1b. 同主体跨键查重与跨键冲突检测（目标作用域全量检测；项目作用域下同步对照全局同义去重与锁定规则）
             if not same_key_facts:
-                peer_facts = [
+                same_scope_peers = [
                     f
-                    for f in existing_by_entity.get(entity.lower(), [])
+                    for f in existing_by_scope_entity.get((target_scope, entity.lower()), [])
                     if not (f.category == category and f.key.lower() == key.lower())
                 ]
+                global_peers = (
+                    [
+                        f
+                        for f in existing_by_scope_entity.get(("global", entity.lower()), [])
+                        if not (f.category == category and f.key.lower() == key.lower())
+                    ]
+                    if target_scope != "global"
+                    else []
+                )
+                peer_candidates: list[tuple[FactItem, bool]] = [
+                    *((f, False) for f in same_scope_peers[:8]),
+                    *((f, True) for f in global_peers[:6]),
+                ]
                 cross_handled = False
-                for ex in peer_facts[:8]:
+                for ex, from_global_fallback in peer_candidates:
                     det = _detect_cross_key_relation_deterministic(
                         ex, cand_category=category, cand_key=key, cand_value=value
                     )
@@ -1027,15 +1091,16 @@ class MemoryConsolidator:
                         logger.debug("跳过跨键同义重复记忆: %s.%s ≈ %s.%s", entity, key, ex.entity, ex.key)
                         cross_handled = True
                         break
-                    if rel == "conflict":
-                        conflict_note = f"跨键规则冲突（与 {ex.entity}.{ex.key}）：{rel_reason or note}"
+                    if rel == "conflict" and (not from_global_fallback or ex.locked):
+                        prefix = "与全局已锁定规则跨键冲突" if from_global_fallback else "跨键规则冲突"
+                        conflict_note = f"{prefix}（与 {ex.entity}.{ex.key}）：{rel_reason or note}"
                         try:
                             await self._store.create_conflict_proposal(
                                 entity=entity,
                                 key=key,
                                 value=value,
                                 category=category,
-                                scope=scope,
+                                scope=target_scope,
                                 source=FactSource.AUTO_EXTRACTED,
                                 confidence=max(0.1, min(1.0, confidence)),
                                 conflict_with=ex.fact_id,
@@ -1070,7 +1135,7 @@ class MemoryConsolidator:
                             key=key,
                             value=value,
                             category=category,
-                            scope=scope,
+                            scope=target_scope,
                             source=FactSource.AUTO_EXTRACTED,
                             confidence=max(0.1, min(1.0, confidence)),
                             conflict_with=L2_PROFILE_CONFLICT_REF,
@@ -1089,7 +1154,7 @@ class MemoryConsolidator:
                     key=key,
                     value=value,
                     category=category,
-                    scope=scope,
+                    scope=target_scope,
                     cardinality=cardinality,
                     source=FactSource.AUTO_EXTRACTED,
                     locked=False,
@@ -1104,12 +1169,14 @@ class MemoryConsolidator:
 
             if res.action in ("created", "appended"):
                 report.facts_added += 1
-                existing_by_key.setdefault((category.value, entity.lower(), key.lower()), []).append(res.fact)
-                existing_by_entity.setdefault(entity.lower(), []).append(res.fact)
+                existing_by_scope_key.setdefault(
+                    (target_scope, category.value, entity.lower(), key.lower()), []
+                ).append(res.fact)
+                existing_by_scope_entity.setdefault((target_scope, entity.lower()), []).append(res.fact)
             elif res.action == "updated":
                 report.facts_updated += 1
-                existing_by_key[(category.value, entity.lower(), key.lower())] = [res.fact]
-                existing_by_entity.setdefault(entity.lower(), []).append(res.fact)
+                existing_by_scope_key[(target_scope, category.value, entity.lower(), key.lower())] = [res.fact]
+                existing_by_scope_entity.setdefault((target_scope, entity.lower()), []).append(res.fact)
             elif res.action == "conflict_pending":
                 report.facts_conflicted += 1
 
@@ -1137,7 +1204,7 @@ class MemoryConsolidator:
             supersedes_id: Optional[str] = None
             if resolves_topic:
                 old_hits = await self._store.search_episodes(
-                    query=resolves_topic, scope=scope, limit=2, query_embedding=embedding
+                    query=resolves_topic, scope=clean_scope, limit=2, query_embedding=embedding
                 )
                 if old_hits and old_hits[0].score >= 0.55 and old_hits[0].episode.status == EpisodeStatus.ACTIVE:
                     await self._store.update_episode(
@@ -1150,7 +1217,7 @@ class MemoryConsolidator:
             # 相似度查重：避免反复写入雷同情景记忆
             similar = await self._store.search_episodes(
                 query=f"{title} {summary}",
-                scope=scope,
+                scope=clean_scope,
                 limit=2,
                 query_embedding=embedding,
             )
@@ -1178,7 +1245,7 @@ class MemoryConsolidator:
                     await self._store.create_episode(
                         title=title,
                         summary=summary,
-                        scope=scope,
+                        scope=clean_scope,
                         entities=entities,
                         tags=tags,
                         importance=importance,

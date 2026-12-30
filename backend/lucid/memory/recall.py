@@ -115,10 +115,15 @@ class MemoryRecallEngine:
         query: str,
         *,
         scope: Optional[str] = None,
+        include_global: bool = True,
         recent_recall_ids: Iterable[str] = (),
         force_trigger: bool = False,
     ) -> MemoryRecallBundle:
-        """执行单轮前置记忆召回：门控过滤 → 实体/事实快查 → 混合情景召回 → 冲突提醒拼装。"""
+        """执行单轮前置记忆召回：门控过滤 → 实体/事实快查 → 混合情景召回 → 冲突提醒拼装。
+
+        当传入项目作用域（非 'global'）且 include_global=True 时，自动执行「项目记忆 + 全局记忆」双层融合并隔离其他项目；
+        当传入 'global' 时仅查询全局记忆；当传入 None 时不限作用域（兼容全库检索）。
+        """
         raw_query = query.strip()
         if not raw_query:
             return MemoryRecallBundle(triggered=False, skip_reason="empty_query", retrieval_mode=self.retrieval_mode)
@@ -127,8 +132,18 @@ class MemoryRecallEngine:
         if not force_trigger and normalized_small in _SMALL_TALK_EXACT:
             return MemoryRecallBundle(triggered=False, skip_reason="small_talk", retrieval_mode=self.retrieval_mode)
 
+        clean_scope = scope.strip() if scope and scope.strip() else None
+        effective_scopes: Optional[list[str]] = None
+        preferred_scope: Optional[str] = None
+        if clean_scope:
+            if clean_scope == "global":
+                effective_scopes = ["global"]
+            else:
+                preferred_scope = clean_scope
+                effective_scopes = [clean_scope, "global"] if include_global else [clean_scope]
+
         # 快速检查是否命中已知精确事实实体
-        active_entities = await self._store.list_active_entities(scope=scope)
+        active_entities = await self._store.list_active_entities(scopes=effective_scopes)
         q_lower = raw_query.lower()
         matched_entities = [
             ent for ent in active_entities if len(ent.strip()) >= 2 and ent.strip().lower() in q_lower
@@ -146,8 +161,8 @@ class MemoryRecallEngine:
                 triggered=False, skip_reason="local_text_transform", retrieval_mode=self.retrieval_mode
             )
 
-        # 查出所有未裁决冲突（支持同一原事实挂多条冲突提案，以及 L2 核心画像跨层冲突）
-        conflicts = await self._store.list_conflicts()
+        # 查出当前可见作用域内未裁决冲突（支持同一原事实挂多条冲突提案，以及 L2 核心画像跨层冲突）
+        conflicts = await self._store.list_conflicts(scopes=effective_scopes)
         conflicts_by_existing_id: dict[str, list[ConflictItem]] = {}
         l2_profile_conflicts: list[ConflictItem] = []
         for item in conflicts:
@@ -156,38 +171,82 @@ class MemoryRecallEngine:
             elif item.existing is not None:
                 conflicts_by_existing_id.setdefault(item.existing.fact_id, []).append(item)
 
-        # 1. 检索 L3 精确事实（实体精准命中 + 置顶常驻规则/偏好 + 词法高分事实）
-        all_active_facts = await self._store.list_facts(scope=scope, status=FactStatus.ACTIVE, limit=200)
+        # 1. 检索 L3 精确事实（项目作用域优先于全局，但受全局已锁定记录的权威保护；实体精准命中 + 置顶常驻规则/偏好 + 词法高分事实）
+        all_active_facts = await self._store.list_facts(
+            scopes=effective_scopes, status=FactStatus.ACTIVE, limit=250
+        )
+        locked_global_single_keys: set[tuple[str, str, str]] = (
+            {
+                (f.category.value, f.entity.lower(), f.key.lower())
+                for f in all_active_facts
+                if f.scope == "global" and f.locked and f.cardinality == FactCardinality.SINGLE
+            }
+            if preferred_scope
+            else set()
+        )
+        if preferred_scope:
+            all_active_facts.sort(
+                key=lambda f: (
+                    not (
+                        f.scope == preferred_scope
+                        and not f.locked
+                        and f.source == FactSource.AUTO_EXTRACTED
+                        and f.cardinality == FactCardinality.SINGLE
+                        and (f.category.value, f.entity.lower(), f.key.lower()) in locked_global_single_keys
+                    ),
+                    f.scope == preferred_scope,
+                    f.locked,
+                    f.pinned,
+                    f.updated_at,
+                ),
+                reverse=True,
+            )
         scored_facts: list[ScoredFact] = []
-        seen_single_keys: set[tuple[str, str, str, str]] = set()
+        seen_single_keys: set[tuple[str, str, str]] = set()
         matched_ent_lower = {e.lower() for e in matched_entities}
         pinned_rule_count = 0
+        project_fact_count = 0
 
         for fact in all_active_facts:
             conflict_list = conflicts_by_existing_id.get(fact.fact_id, [])
             proposals = [c.proposal for c in conflict_list]
             primary_proposal = proposals[0] if proposals else None
+            is_project_fact = bool(preferred_scope and fact.scope == preferred_scope)
+            scope_boost = 0.04 if is_project_fact else 0.0
 
             if fact.cardinality == FactCardinality.SINGLE:
-                skey = (fact.scope, fact.category.value, fact.entity.lower(), fact.key.lower())
+                skey = (fact.category.value, fact.entity.lower(), fact.key.lower())
                 if skey in seen_single_keys:
+                    continue
+                # 权威保护：项目内未锁定的后台自动提炼记录，不得静默压过同键已锁定的全局记录
+                if (
+                    is_project_fact
+                    and not fact.locked
+                    and fact.source == FactSource.AUTO_EXTRACTED
+                    and skey in locked_global_single_keys
+                ):
                     continue
 
             is_pinned_global_rule = fact.pinned and fact.category in (FactCategory.RULE, FactCategory.PREFERENCE)
+            is_project_core_rule = is_project_fact and fact.category in (
+                FactCategory.RULE,
+                FactCategory.PROJECT,
+                FactCategory.ASSET,
+            )
 
             if fact.entity.lower() in matched_ent_lower:
-                score = 0.96 if fact.pinned else 0.92
+                score = min(0.99, round((0.96 if fact.pinned else 0.92) + scope_boost, 4))
                 scored_facts.append(
                     ScoredFact(
                         fact=fact,
                         score=score,
-                        reason=f"实体精准命中：{fact.entity}",
+                        reason=f"{'项目' if is_project_fact else ''}实体精准命中：{fact.entity}",
                         conflict_proposal=primary_proposal,
                         conflict_proposals=proposals,
                     )
                 )
                 if fact.cardinality == FactCardinality.SINGLE:
-                    seen_single_keys.add((fact.scope, fact.category.value, fact.entity.lower(), fact.key.lower()))
+                    seen_single_keys.add((fact.category.value, fact.entity.lower(), fact.key.lower()))
                 if is_pinned_global_rule:
                     pinned_rule_count += 1
                 continue
@@ -196,14 +255,14 @@ class MemoryRecallEngine:
                 scored_facts.append(
                     ScoredFact(
                         fact=fact,
-                        score=0.88,
-                        reason="置顶常驻规则/偏好",
+                        score=min(0.98, round(0.88 + scope_boost, 4)),
+                        reason="项目置顶规则" if is_project_fact else "置顶常驻规则/偏好",
                         conflict_proposal=primary_proposal,
                         conflict_proposals=proposals,
                     )
                 )
                 if fact.cardinality == FactCardinality.SINGLE:
-                    seen_single_keys.add((fact.scope, fact.category.value, fact.entity.lower(), fact.key.lower()))
+                    seen_single_keys.add((fact.category.value, fact.entity.lower(), fact.key.lower()))
                 pinned_rule_count += 1
                 continue
 
@@ -216,18 +275,43 @@ class MemoryRecallEngine:
                 scored_facts.append(
                     ScoredFact(
                         fact=fact,
-                        score=min(0.90, round(lex + (0.08 if fact.pinned else 0.0), 4)),
-                        reason="关键词匹配精确事实",
+                        score=min(0.96, round(lex + (0.08 if fact.pinned else 0.0) + scope_boost, 4)),
+                        reason="项目记忆匹配精确事实" if is_project_fact else "关键词匹配精确事实",
                         conflict_proposal=primary_proposal,
                         conflict_proposals=proposals,
                     )
                 )
                 if fact.cardinality == FactCardinality.SINGLE:
-                    seen_single_keys.add((fact.scope, fact.category.value, fact.entity.lower(), fact.key.lower()))
+                    seen_single_keys.add((fact.category.value, fact.entity.lower(), fact.key.lower()))
+                continue
+
+            # 当前项目专属的规则/架构事实（最多 3 条）在项目会话中作为轻量项目背景注入
+            if is_project_core_rule and project_fact_count < 3:
+                scored_facts.append(
+                    ScoredFact(
+                        fact=fact,
+                        score=0.78,
+                        reason="当前项目专属记忆",
+                        conflict_proposal=primary_proposal,
+                        conflict_proposals=proposals,
+                    )
+                )
+                if fact.cardinality == FactCardinality.SINGLE:
+                    seen_single_keys.add((fact.category.value, fact.entity.lower(), fact.key.lower()))
+                project_fact_count += 1
 
         # 排序并保留置顶常驻规则与高分召回事实，避免互相挤出 Top-K
-        scored_facts.sort(key=lambda s: (s.score, s.fact.pinned, s.fact.locked, s.fact.version), reverse=True)
-        fact_limit = max(2, self._top_k) + min(3, pinned_rule_count)
+        scored_facts.sort(
+            key=lambda s: (
+                s.score,
+                bool(preferred_scope and s.fact.scope == preferred_scope),
+                s.fact.pinned,
+                s.fact.locked,
+                s.fact.version,
+            ),
+            reverse=True,
+        )
+        fact_limit = max(2, self._top_k) + min(3, pinned_rule_count + project_fact_count)
         chosen_facts = scored_facts[:fact_limit]
 
         # 2. 检索 L4 情景历史记忆（支持相对时间线索与可选 pgvector 混合检索）
@@ -238,7 +322,8 @@ class MemoryRecallEngine:
 
         raw_episodes = await self._store.search_episodes(
             query=raw_query,
-            scope=scope,
+            scopes=effective_scopes,
+            preferred_scope=preferred_scope,
             date_from=date_from,
             date_to=date_to,
             limit=self._top_k + 3,
@@ -248,7 +333,8 @@ class MemoryRecallEngine:
         if not raw_episodes and time_hint is not None:
             raw_episodes = await self._store.search_episodes(
                 query=raw_query,
-                scope=scope,
+                scopes=effective_scopes,
+                preferred_scope=preferred_scope,
                 limit=self._top_k + 3,
                 query_embedding=query_embedding,
             )
@@ -288,11 +374,12 @@ class MemoryRecallEngine:
                     conflict_warnings.append(item_hint)
                     per_hints.append(item_hint)
                 hint = "；".join(per_hints)
+            scope_badge = "[项目记忆] " if f.scope != "global" else ""
             recall_items.append(
                 MemoryRecallItem(
                     memory_id=f.fact_id,
                     source="fact",
-                    snippet=f"[{f.category.value}] {f.entity}.{f.key} = {f.value}",
+                    snippet=f"[{f.category.value}] {scope_badge}{f.entity}.{f.key} = {f.value}",
                     score=sf.score,
                     entity=f.entity,
                     has_conflict=has_conf,
@@ -311,11 +398,12 @@ class MemoryRecallEngine:
         for se in chosen_episodes:
             ep = se.episode
             date_str = ep.event_time.strftime("%Y-%m-%d")
+            scope_badge = "[项目记忆] " if ep.scope != "global" else ""
             recall_items.append(
                 MemoryRecallItem(
                     memory_id=ep.episode_id,
                     source="episode",
-                    snippet=f"[{date_str}] {ep.title}：{ep.summary[:120]}",
+                    snippet=f"[{date_str}] {scope_badge}{ep.title}：{ep.summary[:120]}",
                     score=se.score,
                     entity=ep.entities[0] if ep.entities else None,
                     has_conflict=False,
@@ -347,6 +435,8 @@ class MemoryRecallEngine:
             for sf in facts:
                 f = sf.fact
                 tags: list[str] = []
+                if f.scope != "global":
+                    tags.append("项目记忆")
                 if f.locked:
                     tags.append("已锁定")
                 if f.pinned and f.category in (FactCategory.RULE, FactCategory.PREFERENCE):
@@ -360,8 +450,9 @@ class MemoryRecallEngine:
             for se in episodes:
                 ep = se.episode
                 date_str = ep.event_time.strftime("%Y-%m-%d")
+                scope_tag = " [项目记忆]" if ep.scope != "global" else ""
                 status_tag = "" if ep.status.value == "active" else f" [{ep.status.value}]"
-                lines.append(f"- ({ep.episode_id}) [{date_str}]{status_tag} {ep.title}：{ep.summary}")
+                lines.append(f"- ({ep.episode_id}) [{date_str}]{scope_tag}{status_tag} {ep.title}：{ep.summary}")
         if conflict_warnings:
             lines.append("【记忆冲突提醒（执行关键动作前务必先向用户确认，严禁盲猜）】")
             for warning in conflict_warnings:

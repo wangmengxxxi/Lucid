@@ -39,6 +39,10 @@ class _UpsertFactArgs(BaseModel):
         default=False,
         description="仅当用户在本轮明确要求覆盖/替换已锁定旧记忆时才置为 true；常规记录必须保持 false，避免误覆写锁定记忆",
     )
+    scope_target: str = Field(
+        default="auto",
+        description="记忆写入作用域：auto（默认：项目文件夹内非联系人事实写入本项目记忆，否则写入全局）/ project / global",
+    )
 
 
 class _DeleteFactArgs(BaseModel):
@@ -65,6 +69,7 @@ def create_memory_tools(memory_service: Any) -> list[BaseTool]:
         entity: Optional[str] = None,
         category: Optional[str] = None,
         keyword: Optional[str] = None,
+        config: RunnableConfig = None,  # type: ignore[assignment]
     ) -> str:
         cat_enum: Optional[FactCategory] = None
         if category:
@@ -73,8 +78,18 @@ def create_memory_tools(memory_service: Any) -> list[BaseTool]:
             except ValueError:
                 return f"无效的 category `{category}`，可选值：contact / project / preference / rule / asset / other。"
 
-        facts = await memory_service.list_facts(entity=entity, category=cat_enum, keyword=keyword, limit=20)
-        conflicts = await memory_service.list_conflicts(entity=entity)
+        configurable = (config or {}).get("configurable", {})
+        session_scope = str(configurable.get("memory_scope") or "").strip() or None
+        scopes = (
+            [session_scope, "global"]
+            if (session_scope and session_scope != "global")
+            else (["global"] if session_scope == "global" else None)
+        )
+
+        facts = await memory_service.list_facts(
+            scopes=scopes, entity=entity, category=cat_enum, keyword=keyword, limit=20
+        )
+        conflicts = await memory_service.list_conflicts(entity=entity, scopes=scopes)
         if not facts and not conflicts:
             return "未在精确事实库中找到匹配记录。"
 
@@ -83,7 +98,8 @@ def create_memory_tools(memory_service: Any) -> list[BaseTool]:
             lines.append(f"共找到 {len(facts)} 条生效精确事实：")
             for f in facts:
                 lock = " [已锁定]" if f.locked else ""
-                lines.append(f"- ({f.fact_id}) [{f.category.value}] {f.entity}.{f.key} = {f.value} (v{f.version}){lock}")
+                proj = " [项目记忆]" if f.scope != "global" else ""
+                lines.append(f"- ({f.fact_id}) [{f.category.value}] {f.entity}.{f.key} = {f.value} (v{f.version}){proj}{lock}")
         if conflicts:
             lines.append(f"\n⚠️ 检测到 {len(conflicts)} 条待确认冲突提案：")
             for c in conflicts[:5]:
@@ -100,6 +116,7 @@ def create_memory_tools(memory_service: Any) -> list[BaseTool]:
         days_back: Optional[int] = None,
         include_outdated: bool = False,
         limit: int = 5,
+        config: RunnableConfig = None,  # type: ignore[assignment]
     ) -> str:
         date_from: Optional[datetime] = None
         if days_back is not None:
@@ -107,8 +124,12 @@ def create_memory_tools(memory_service: Any) -> list[BaseTool]:
 
             date_from = datetime.now(timezone.utc) - timedelta(days=days_back)
 
+        configurable = (config or {}).get("configurable", {})
+        session_scope = str(configurable.get("memory_scope") or "").strip() or None
+
         result = await memory_service.search_memories(
             query=query,
+            scope=session_scope,
             entity=entity,
             date_from=date_from,
             include_outdated=include_outdated,
@@ -140,6 +161,7 @@ def create_memory_tools(memory_service: Any) -> list[BaseTool]:
         cardinality: str = "single",
         note: str = "",
         force_override: bool = False,
+        scope_target: str = "auto",
         config: RunnableConfig = None,  # type: ignore[assignment]
     ) -> str:
         try:
@@ -151,6 +173,19 @@ def create_memory_tools(memory_service: Any) -> list[BaseTool]:
         configurable = (config or {}).get("configurable", {})
         session_id = configurable.get("thread_id")
         run_id = configurable.get("run_id")
+        session_scope = str(configurable.get("memory_scope") or "global").strip() or "global"
+        st = (scope_target or "auto").strip().lower()
+        if st == "global":
+            resolved_scope = "global"
+        elif st == "project":
+            resolved_scope = session_scope
+        else:
+            # auto：项目文件夹对话中，除联系人外默认记入当前项目专属记忆；普通会话记入全局
+            resolved_scope = (
+                session_scope
+                if (session_scope != "global" and cat_enum != FactCategory.CONTACT)
+                else "global"
+            )
 
         try:
             res = await memory_service.upsert_fact(
@@ -158,6 +193,7 @@ def create_memory_tools(memory_service: Any) -> list[BaseTool]:
                 key=key,
                 value=value,
                 category=cat_enum,
+                scope=resolved_scope,
                 cardinality=card_enum,
                 source=FactSource.USER_EXPLICIT,
                 note=note,
@@ -168,13 +204,17 @@ def create_memory_tools(memory_service: Any) -> list[BaseTool]:
         except ValueError as exc:
             return f"写入失败：{exc}"
 
+        scope_label = "项目记忆" if resolved_scope != "global" else "全局记忆"
         if res.action == "conflict_pending":
             old_val = res.previous_fact.value if res.previous_fact else "未知"
             return (
                 f"已挂起待审核冲突提案（{res.fact.fact_id}）：{entity}.{key} 当前锁定值为「{old_val}」，"
                 f"新值「{value}」需用户在记忆面板或明确确认后生效。"
             )
-        return f"{res.message}：（{res.fact.fact_id}）{res.fact.entity}.{res.fact.key} = {res.fact.value}（v{res.fact.version}）"
+        return (
+            f"{res.message}（{scope_label} · {res.fact.fact_id}）"
+            f"{res.fact.entity}.{res.fact.key} = {res.fact.value}（v{res.fact.version}）"
+        )
 
     async def _delete_fact(fact_id: str, reason: str = "") -> str:
         ok = await memory_service.delete_fact(fact_id.strip(), actor="agent", reason=reason or "用户指令删除")
