@@ -17,7 +17,7 @@ CORE_SYSTEM_DIRECTIVES = """【核心行动与动态编排协议】
      b) 用户明确要求“并行拆解 / 分步执行 / 多路调研后汇总 / 综合体检”；
      c) 涉及多阶段先后依赖（例如先多路搜集/审查，再综合整理或触发写入/外发）。
    - 日常寒暄、单步问答、单次计算或简单读写一条记忆时，直接处理即可，不要滥用 `delegate_dag_plan`。
-3. 专长技能（Skill）：当任务匹配下方技能手册描述时，先调用 `load_skill` 阅读 SOP，再按规范执行。
+3. 专长技能（Skill）：仅在单链路直接执行且匹配技能手册时先调用 `load_skill` 阅读 SOP；若任务已满足第 2 条应走 `delegate_dag_plan`，直接调用 `delegate_dag_plan` 即可（DAG 编排器会自动为子节点预装所需技能手册，主对话无需先调 `load_skill`）。
 4. 四层记忆与大引用：
    - 用户要求记住、更新或遗忘重要事实时调用 `upsert_fact` / `delete_fact`；深查历史结论调用 `search_memories` / `query_facts`。
    - 若工具输出被归档为大内容引用（`artifact_id`），先基于预览作答，需细节时调用 `search_artifact` 或 `read_artifact` 局部查阅。
