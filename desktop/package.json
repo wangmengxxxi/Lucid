@@ -1,0 +1,16 @@
+{
+  "name": "lucid-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Lucid Tauri 2 (Rust) native Windows desktop shell",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "build:exe": "tauri build --no-bundle",
+    "build:nsis": "tauri build --bundles nsis",
+    "build:frontend": "npm --prefix ../frontend run build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.7"
+  }
+}
