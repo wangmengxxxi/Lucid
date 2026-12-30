@@ -24,6 +24,7 @@ logs/
 # Frontend & Desktop
 frontend/node_modules/
 frontend/dist/
+*.tsbuildinfo
 desktop/src-tauri/target/
 
 # IDE & OS
