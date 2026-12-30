@@ -3,6 +3,7 @@
 import React from "react";
 import {
   Clock3,
+  Loader2,
   MessageSquare,
   Plus,
   Settings2,
@@ -23,18 +24,24 @@ export const Sidebar: React.FC = () => {
     health,
     pendingApprovals,
     pendingConflictsCount,
+    activeRunsBySession,
     openSettings,
     isStreaming,
   } = useLucidStore();
 
   const totalAlerts = pendingApprovals.length + pendingConflictsCount;
+  const anyBackgroundRunning =
+    isStreaming ||
+    Object.values(activeRunsBySession).some(
+      (r) => r.status === "running" || r.status === "queued"
+    );
 
   return (
     <aside className="w-[248px] shrink-0 h-full flex flex-col liquid-glass rounded-[28px] overflow-hidden select-none">
       {/* 极简品牌顶栏 + 新建对话 */}
       <div className="px-4 pt-4 pb-3 flex items-center justify-between">
         <div className="flex items-center gap-2.5">
-          <NomiAvatar size={34} mood={isStreaming ? "thinking" : "idle"} interactive />
+          <NomiAvatar size={34} mood={anyBackgroundRunning ? "thinking" : "idle"} interactive />
           <div className="leading-none">
             <div className="text-[15px] font-bold tracking-tight text-[var(--text-primary)]">
               Lucid
@@ -70,6 +77,9 @@ export const Sidebar: React.FC = () => {
           sessions.map((s) => {
             const isSelected = currentSessionId === s.session_id;
             const isTaskSession = s.session_type === "task";
+            const bgRun = activeRunsBySession[s.session_id];
+            const isBgRunning = bgRun && (bgRun.status === "running" || bgRun.status === "queued");
+            const isBgInterrupted = bgRun && bgRun.status === "paused_interrupted";
             return (
               <div
                 key={s.session_id}
@@ -80,7 +90,9 @@ export const Sidebar: React.FC = () => {
                     : "hover:bg-white/45 dark:hover:bg-white/[0.06] text-[var(--text-secondary)]"
                 }`}
               >
-                {isTaskSession ? (
+                {isBgRunning ? (
+                  <Loader2 className="w-3.5 h-3.5 shrink-0 text-[var(--text-primary)] animate-spin" />
+                ) : isTaskSession ? (
                   <Clock3
                     className={`w-3.5 h-3.5 shrink-0 ${
                       isSelected ? "text-[var(--accent)]" : "text-amber-500/80"
@@ -98,9 +110,19 @@ export const Sidebar: React.FC = () => {
                   <div className="text-[13px] font-medium truncate leading-snug">
                     {s.title || "新对话"}
                   </div>
-                  <div className="text-[10.5px] text-[var(--text-tertiary)] truncate">
-                    {isTaskSession ? "自动提醒 · " : ""}
-                    {formatRelativeTime(s.updated_at)}
+                  <div className="text-[10.5px] text-[var(--text-tertiary)] truncate flex items-center gap-1">
+                    {isBgRunning ? (
+                      <span className="text-[var(--text-primary)] font-medium">后台执行中…</span>
+                    ) : isBgInterrupted ? (
+                      <span className="text-amber-600 dark:text-amber-400 font-medium">
+                        已挂起 · 可续跑
+                      </span>
+                    ) : (
+                      <>
+                        {isTaskSession ? "自动提醒 · " : ""}
+                        {formatRelativeTime(s.updated_at)}
+                      </>
+                    )}
                   </div>
                 </div>
 
