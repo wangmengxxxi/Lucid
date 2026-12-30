@@ -2,9 +2,10 @@
 
 import React, { useEffect } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Brain, Clock3, Cpu, ShieldCheck, X } from "lucide-react";
+import { Brain, Clock3, Cpu, ShieldCheck, SlidersHorizontal, X } from "lucide-react";
 import { useLucidStore, type SettingsTab } from "../store/useLucidStore";
 import { ApprovalsView } from "./ApprovalsView";
+import { LlmSettingsView } from "./LlmSettingsView";
 import { McpSkillsView } from "./McpSkillsView";
 import { MemoryView } from "./MemoryView";
 import { TasksView } from "./TasksView";
@@ -34,6 +35,7 @@ export const SettingsModal: React.FC = () => {
     icon: React.ComponentType<{ className?: string }>;
     badge?: number;
   }> = [
+    { id: "models", label: "模型与端点", icon: SlidersHorizontal },
     { id: "memory", label: "记忆与画像", icon: Brain, badge: pendingConflictsCount },
     { id: "tasks", label: "定时提醒", icon: Clock3 },
     { id: "tools", label: "工具与技能", icon: Cpu },
@@ -124,6 +126,7 @@ export const SettingsModal: React.FC = () => {
               </button>
 
               <div className="flex-1 overflow-y-auto p-5 sm:p-6">
+                {settingsTab === "models" && <LlmSettingsView />}
                 {settingsTab === "memory" && <MemoryView />}
                 {settingsTab === "tasks" && <TasksView />}
                 {settingsTab === "tools" && <McpSkillsView />}

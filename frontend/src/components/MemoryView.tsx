@@ -6,6 +6,8 @@ import {
   AlertTriangle,
   Check,
   FileCode2,
+  Folder,
+  Globe,
   Info,
   Lock,
   Pin,
@@ -20,7 +22,12 @@ import {
   X,
 } from "lucide-react";
 import { lucidApi } from "../api/client";
-import { useLucidStore, type MemorySubTab } from "../store/useLucidStore";
+import {
+  extractFolderBasename,
+  formatMemoryScopeLabel,
+  useLucidStore,
+  type MemorySubTab,
+} from "../store/useLucidStore";
 import type {
   ArtifactMeta,
   ArtifactReadResult,
@@ -53,10 +60,13 @@ const FACT_CATEGORIES: Array<{ value: FactCategory; label: string }> = [
 
 export const MemoryView: React.FC = () => {
   const {
+    sessions,
     memorySubTab,
     setMemorySubTab,
     memorySearchHint,
     setMemorySearchHint,
+    memoryScopeFilter,
+    setMemoryScopeFilter,
     refreshGlobalBadges,
     pushToast,
   } = useLucidStore();
@@ -70,6 +80,7 @@ export const MemoryView: React.FC = () => {
   const [showAddFact, setShowAddFact] = useState(false);
   const [newFact, setNewFact] = useState({
     category: "preference" as FactCategory,
+    scope: "global",
     entity: "",
     key: "",
     value: "",
@@ -121,16 +132,91 @@ export const MemoryView: React.FC = () => {
     void loadAll();
   }, [loadAll]);
 
+  // 聚合所有可见作用域（全局 + 全部已打开或已沉淀记忆的项目文件夹）
+  const projectScopeOptions = useMemo(() => {
+    const map = new Map<string, { scope: string; label: string; workspacePath?: string }>();
+    for (const s of sessions) {
+      if (s.memory_scope && s.memory_scope !== "global") {
+        if (!map.has(s.memory_scope)) {
+          map.set(s.memory_scope, {
+            scope: s.memory_scope,
+            label: s.workspace_path
+              ? extractFolderBasename(s.workspace_path)
+              : formatMemoryScopeLabel(s.memory_scope),
+            workspacePath: s.workspace_path || undefined,
+          });
+        }
+      }
+    }
+    for (const f of facts) {
+      if (f.scope && f.scope !== "global" && !map.has(f.scope)) {
+        map.set(f.scope, { scope: f.scope, label: formatMemoryScopeLabel(f.scope) });
+      }
+    }
+    for (const ep of episodes) {
+      if (ep.scope && ep.scope !== "global" && !map.has(ep.scope)) {
+        map.set(ep.scope, { scope: ep.scope, label: formatMemoryScopeLabel(ep.scope) });
+      }
+    }
+    for (const c of conflicts) {
+      if (c.proposal.scope && c.proposal.scope !== "global" && !map.has(c.proposal.scope)) {
+        map.set(c.proposal.scope, {
+          scope: c.proposal.scope,
+          label: formatMemoryScopeLabel(c.proposal.scope),
+        });
+      }
+    }
+    return Array.from(map.values());
+  }, [conflicts, episodes, facts, sessions]);
+
+  // 切换作用域筛选时，同步新事实表单默认归属
+  useEffect(() => {
+    setNewFact((prev) => ({
+      ...prev,
+      scope: memoryScopeFilter === "all" ? "global" : memoryScopeFilter,
+    }));
+  }, [memoryScopeFilter]);
+
+  const scopedFacts = useMemo(() => {
+    if (memoryScopeFilter === "all") return facts;
+    return facts.filter((f) => (f.scope || "global") === memoryScopeFilter);
+  }, [facts, memoryScopeFilter]);
+
+  const scopedConflicts = useMemo(() => {
+    if (memoryScopeFilter === "all") return conflicts;
+    return conflicts.filter((c) => (c.proposal.scope || "global") === memoryScopeFilter);
+  }, [conflicts, memoryScopeFilter]);
+
+  const scopedEpisodes = useMemo(() => {
+    if (memoryScopeFilter === "all") return episodes;
+    return episodes.filter((ep) => (ep.scope || "global") === memoryScopeFilter);
+  }, [episodes, memoryScopeFilter]);
+
+  const sessionScopeMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of sessions) {
+      map.set(s.session_id, s.memory_scope || "global");
+    }
+    return map;
+  }, [sessions]);
+
+  const scopedArtifacts = useMemo(() => {
+    if (memoryScopeFilter === "all") return artifacts;
+    return artifacts.filter(
+      (art) => (sessionScopeMap.get(art.session_id) || "global") === memoryScopeFilter
+    );
+  }, [artifacts, memoryScopeFilter, sessionScopeMap]);
+
   const filteredFacts = useMemo(() => {
     const q = factSearch.trim().toLowerCase();
-    if (!q) return facts;
-    return facts.filter(
+    if (!q) return scopedFacts;
+    return scopedFacts.filter(
       (f) =>
         f.entity.toLowerCase().includes(q) ||
         f.key.toLowerCase().includes(q) ||
         f.value.toLowerCase().includes(q)
     );
-  }, [factSearch, facts]);
+  }, [factSearch, scopedFacts]);
 
   const handleSaveProfile = async () => {
     setSavingProfile(true);
@@ -154,7 +240,14 @@ export const MemoryView: React.FC = () => {
     try {
       const res = await lucidApi.createFact(newFact);
       pushToast("success", res.message || "已记录到长期记忆");
-      setNewFact({ category: "preference", entity: "", key: "", value: "", note: "" });
+      setNewFact({
+        category: "preference",
+        scope: memoryScopeFilter === "all" ? "global" : memoryScopeFilter,
+        entity: "",
+        key: "",
+        value: "",
+        note: "",
+      });
       setShowAddFact(false);
       await loadAll();
       void refreshGlobalBadges();
@@ -193,12 +286,22 @@ export const MemoryView: React.FC = () => {
     [pushToast]
   );
 
-  // 切换到「文件引用」子标签时自动加载第一份文档，避免右侧空白
+  // 切换到「文件引用」子标签或切换作用域时，自动加载当前范围下的首份文档，避免右侧空白或串显其他项目引用
   useEffect(() => {
-    if (memorySubTab === "artifacts" && artifacts.length > 0 && !activeArtifact && !loadingArtifact) {
-      void handleOpenArtifact(artifacts[0]);
+    if (memorySubTab !== "artifacts") return;
+    if (scopedArtifacts.length === 0) {
+      if (activeArtifact !== null) {
+        setActiveArtifact(null);
+      }
+      return;
     }
-  }, [activeArtifact, artifacts, handleOpenArtifact, loadingArtifact, memorySubTab]);
+    const stillVisible =
+      activeArtifact !== null &&
+      scopedArtifacts.some((a) => a.artifact_id === activeArtifact.meta.artifact_id);
+    if (!stillVisible && !loadingArtifact) {
+      void handleOpenArtifact(scopedArtifacts[0]);
+    }
+  }, [activeArtifact, handleOpenArtifact, loadingArtifact, memorySubTab, scopedArtifacts]);
 
   const handleToggleArtifactPin = async () => {
     if (!activeArtifact) return;
@@ -220,7 +323,8 @@ export const MemoryView: React.FC = () => {
   const handleRunAudit = async () => {
     setAuditing(true);
     try {
-      const report = await lucidApi.auditMemories();
+      const targetScope = memoryScopeFilter === "all" ? undefined : memoryScopeFilter;
+      const report = await lucidApi.auditMemories(targetScope);
       setAuditReport(report);
       if (report.findings.length === 0) {
         pushToast("success", "记忆体检完成，未发现异常");
@@ -240,7 +344,8 @@ export const MemoryView: React.FC = () => {
       pushToast("success", "已清理问题记忆");
       await loadAll();
       void refreshGlobalBadges();
-      const refreshed = await lucidApi.auditMemories();
+      const targetScope = memoryScopeFilter === "all" ? undefined : memoryScopeFilter;
+      const refreshed = await lucidApi.auditMemories(targetScope);
       setAuditReport(refreshed);
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : "清理失败");
@@ -263,10 +368,10 @@ export const MemoryView: React.FC = () => {
 
   const subTabs: Array<{ id: MemorySubTab; label: string; count?: number }> = [
     { id: "profile", label: "核心画像" },
-    { id: "facts", label: "事实记忆", count: facts.length },
-    { id: "conflicts", label: "待裁决冲突", count: conflicts.length },
-    { id: "episodes", label: "历史摘要", count: episodes.length },
-    { id: "artifacts", label: "文件引用", count: artifacts.length },
+    { id: "facts", label: "事实记忆", count: scopedFacts.length },
+    { id: "conflicts", label: "待裁决冲突", count: scopedConflicts.length },
+    { id: "episodes", label: "历史摘要", count: scopedEpisodes.length },
+    { id: "artifacts", label: "文件引用", count: scopedArtifacts.length },
   ];
 
   const profilePct = profile
@@ -369,6 +474,63 @@ export const MemoryView: React.FC = () => {
         </div>
       )}
 
+      {/* 作用域筛选胶囊条（全部 / 全局 / 各项目专属记忆） */}
+      <div className="space-y-1.5">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setMemoryScopeFilter("all")}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-semibold transition-colors cursor-pointer ${
+              memoryScopeFilter === "all"
+                ? "bg-[var(--accent)] text-[var(--accent-fg)] shadow-xs"
+                : "liquid-pill text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <span>全部范围</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setMemoryScopeFilter("global")}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-semibold transition-colors cursor-pointer ${
+              memoryScopeFilter === "global"
+                ? "bg-[var(--accent)] text-[var(--accent-fg)] shadow-xs"
+                : "liquid-pill text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <Globe className="w-3 h-3" />
+            <span>全局记忆</span>
+          </button>
+          {projectScopeOptions.map((opt) => {
+            const active = memoryScopeFilter === opt.scope;
+            return (
+              <button
+                key={opt.scope}
+                type="button"
+                onClick={() => setMemoryScopeFilter(opt.scope)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-semibold transition-colors cursor-pointer max-w-[200px] ${
+                  active
+                    ? "bg-[var(--accent)] text-[var(--accent-fg)] shadow-xs"
+                    : "liquid-pill text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+                title={opt.workspacePath ? `项目目录：${opt.workspacePath}` : opt.scope}
+              >
+                <Folder className="w-3 h-3 shrink-0" />
+                <span className="truncate">{opt.label}</span>
+              </button>
+            );
+          })}
+        </div>
+        {memoryScopeFilter !== "all" && memoryScopeFilter !== "global" && (
+          <div className="text-[11.5px] text-[var(--text-tertiary)] px-1">
+            当前正在查看项目「
+            <strong className="text-[var(--text-primary)]">
+              {formatMemoryScopeLabel(memoryScopeFilter, sessions)}
+            </strong>
+            」的专属记忆——在该项目文件夹内对话时会自动融合「本项目 + 全局」记忆，并与其他项目严格隔离。
+          </div>
+        )}
+      </div>
+
       {/* 子标签 */}
       <div className="relative inline-flex flex-wrap p-1 rounded-full bg-black/[0.045] dark:bg-white/[0.06] border border-[var(--divider)]">
         {subTabs.map((t) => {
@@ -411,6 +573,15 @@ export const MemoryView: React.FC = () => {
       {/* 1. 核心画像 */}
       {memorySubTab === "profile" && (
         <div className="rounded-[24px] bg-[var(--glass-surface-subtle)] border border-[var(--divider)] p-4 space-y-3">
+          {memoryScopeFilter !== "all" && memoryScopeFilter !== "global" && (
+            <div className="rounded-xl bg-[var(--accent-soft)] border border-[var(--divider)] px-3 py-2 flex items-start gap-2 text-[11.5px] text-[var(--text-secondary)]">
+              <Info className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0 mt-0.5" />
+              <span>
+                <strong className="text-[var(--text-primary)]">全局最高准则（L2）：</strong>
+                核心画像（<code>profile.md</code>）在所有普通对话与项目文件夹中统一生效，不随单个项目隔离；项目专属规范请记录在「事实记忆」中。
+              </span>
+            </div>
+          )}
           <div className="flex items-center justify-between gap-2">
             <span className="text-[12px] text-[var(--text-tertiary)]">
               当前 {profileDraft.length} 字（建议 ≤ {profile?.max_recommended_chars ?? 1500} 字，已用 {profilePct}%）
@@ -465,6 +636,19 @@ export const MemoryView: React.FC = () => {
               className="rounded-2xl bg-[var(--glass-surface-subtle)] border border-[var(--divider)] p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5"
             >
               <select
+                value={newFact.scope}
+                onChange={(e) => setNewFact((s) => ({ ...s, scope: e.target.value }))}
+                className="rounded-xl px-3 py-1.5 text-[12.5px] bg-[var(--code-bg)] border border-[var(--code-border)]"
+                title="选择这条记忆归属全局还是某个项目文件夹"
+              >
+                <option value="global">🌐 全局记忆（跨所有对话生效）</option>
+                {projectScopeOptions.map((opt) => (
+                  <option key={opt.scope} value={opt.scope}>
+                    📁 项目记忆：{opt.label}
+                  </option>
+                ))}
+              </select>
+              <select
                 value={newFact.category}
                 onChange={(e) =>
                   setNewFact((s) => ({ ...s, category: e.target.value as FactCategory }))
@@ -481,14 +665,14 @@ export const MemoryView: React.FC = () => {
                 type="text"
                 value={newFact.entity}
                 onChange={(e) => setNewFact((s) => ({ ...s, entity: e.target.value }))}
-                placeholder="对象（如：张三 / 用户）"
+                placeholder="对象（如：张三 / 当前项目）"
                 className="rounded-xl px-3 py-1.5 text-[12.5px] bg-[var(--code-bg)] border border-[var(--code-border)]"
               />
               <input
                 type="text"
                 value={newFact.key}
                 onChange={(e) => setNewFact((s) => ({ ...s, key: e.target.value }))}
-                placeholder="属性（如：邮箱 / 偏好）"
+                placeholder="属性（如：邮箱 / 打包方式 / 代码规范）"
                 className="rounded-xl px-3 py-1.5 text-[12.5px] bg-[var(--code-bg)] border border-[var(--code-border)]"
               />
               <input
@@ -496,7 +680,7 @@ export const MemoryView: React.FC = () => {
                 value={newFact.value}
                 onChange={(e) => setNewFact((s) => ({ ...s, value: e.target.value }))}
                 placeholder="内容值"
-                className="rounded-xl px-3 py-1.5 text-[12.5px] bg-[var(--code-bg)] border border-[var(--code-border)]"
+                className="sm:col-span-2 rounded-xl px-3 py-1.5 text-[12.5px] bg-[var(--code-bg)] border border-[var(--code-border)]"
               />
               <div className="sm:col-span-2 flex justify-end gap-2">
                 <button
@@ -530,8 +714,21 @@ export const MemoryView: React.FC = () => {
                     className="rounded-2xl bg-[var(--glass-surface-subtle)] border border-[var(--divider)] p-3.5 space-y-2"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <div className="text-[13px] font-semibold truncate">
-                        {fact.entity} · <span className="text-[var(--text-tertiary)] font-normal">{fact.key}</span>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {fact.scope && fact.scope !== "global" && (
+                          <span
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-[var(--accent-soft)] text-[10px] font-semibold text-[var(--text-secondary)] shrink-0"
+                            title={`项目专属记忆：${fact.scope}`}
+                          >
+                            <Folder className="w-2.5 h-2.5" />
+                            <span className="max-w-[78px] truncate">
+                              {formatMemoryScopeLabel(fact.scope, sessions)}
+                            </span>
+                          </span>
+                        )}
+                        <div className="text-[13px] font-semibold truncate">
+                          {fact.entity} · <span className="text-[var(--text-tertiary)] font-normal">{fact.key}</span>
+                        </div>
                       </div>
                       <div className="flex items-center gap-1">
                         <button
@@ -628,12 +825,12 @@ export const MemoryView: React.FC = () => {
             </div>
           </div>
 
-          {conflicts.length === 0 ? (
+          {scopedConflicts.length === 0 ? (
             <div className="py-14 text-center text-[13px] text-[var(--text-tertiary)]">
-              当前没有待处理的记忆冲突
+              当前范围下没有待处理的记忆冲突
             </div>
           ) : (
-            conflicts.map((item) => {
+            scopedConflicts.map((item) => {
               const isL2ProfileConflict =
                 item.proposal.conflict_with === "__l2_profile__" ||
                 (!item.existing && item.proposal.note.includes("L2 核心画像"));
@@ -755,18 +952,26 @@ export const MemoryView: React.FC = () => {
       {/* 4. 情景摘要 */}
       {memorySubTab === "episodes" && (
         <div className="space-y-2.5">
-          {episodes.length === 0 ? (
+          {scopedEpisodes.length === 0 ? (
             <div className="py-12 text-center text-[13px] text-[var(--text-tertiary)]">
-              暂无历史情景记忆
+              当前范围下暂无历史情景记忆
             </div>
           ) : (
-            episodes.map((ep) => (
+            scopedEpisodes.map((ep) => (
               <div
                 key={ep.episode_id}
                 className="rounded-2xl bg-[var(--glass-surface-subtle)] border border-[var(--divider)] p-3.5 flex items-start justify-between gap-3"
               >
                 <div className="space-y-1 min-w-0">
-                  <div className="text-[13.5px] font-semibold">{ep.title}</div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {ep.scope && ep.scope !== "global" && (
+                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-[var(--accent-soft)] text-[10px] font-semibold text-[var(--text-secondary)]">
+                        <Folder className="w-2.5 h-2.5" />
+                        <span>{formatMemoryScopeLabel(ep.scope, sessions)}</span>
+                      </span>
+                    )}
+                    <div className="text-[13.5px] font-semibold">{ep.title}</div>
+                  </div>
                   <p className="m-0 text-[12.5px] text-[var(--text-secondary)] leading-relaxed">
                     {ep.summary}
                   </p>
@@ -795,12 +1000,12 @@ export const MemoryView: React.FC = () => {
       {memorySubTab === "artifacts" && (
         <div className="grid grid-cols-1 md:grid-cols-[248px_minmax(0,1fr)] gap-3 items-start">
           <div className="space-y-2 max-h-[540px] overflow-y-auto pr-0.5">
-            {artifacts.length === 0 ? (
+            {scopedArtifacts.length === 0 ? (
               <div className="py-12 text-center text-[12.5px] text-[var(--text-tertiary)]">
-                暂无大文本与上传文件引用
+                当前范围下暂无大文本与上传文件引用
               </div>
             ) : (
-              artifacts.map((art) => {
+              scopedArtifacts.map((art) => {
                 const selected = activeArtifact?.meta.artifact_id === art.artifact_id;
                 return (
                   <button

@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import {
   AlertTriangle,
+  ArrowLeft,
   Brain,
   Check,
   ChevronDown,
@@ -11,20 +12,30 @@ import {
   Copy,
   ExternalLink,
   FileCode2,
+  FileText,
+  Folder,
+  FolderOpen,
+  FolderPlus,
   GitBranch,
+  MessageSquarePlus,
   RefreshCw,
   ScanEye,
+  Search,
   ShieldCheck,
+  Unlink,
   X,
 } from "lucide-react";
 import { lucidApi } from "../api/client";
-import { useLucidStore, type InspectorTab } from "../store/useLucidStore";
+import { extractFolderBasename, useLucidStore, type InspectorTab } from "../store/useLucidStore";
 import type {
   ArtifactMeta,
   ArtifactReadResult,
   LucidEvent,
   MemoryRecallItem,
+  WorkspaceEntryDTO,
+  WorkspaceFilePreviewDTO,
 } from "../types/lucid";
+import { desktopBridge } from "../utils/desktop";
 import {
   EVENT_STYLE_MAP,
   extractRecalledMemories,
@@ -113,6 +124,7 @@ function matchAuditCategory(ev: LucidEvent, cat: AuditCategory): boolean {
 
 export const XRayPanel: React.FC = () => {
   const {
+    sessions,
     currentSessionId,
     events,
     dags,
@@ -126,9 +138,18 @@ export const XRayPanel: React.FC = () => {
     setSelectedNodeFilter,
     selectedArtifactId,
     inspectArtifact,
+    pickAndBindCurrentWorkspace,
+    bindSessionWorkspace,
+    insertIntoComposer,
     openSettings,
     pushToast,
   } = useLucidStore();
+
+  const currentSession = useMemo(
+    () => sessions.find((s) => s.session_id === currentSessionId) ?? null,
+    [currentSessionId, sessions]
+  );
+  const workspacePath = currentSession?.workspace_path ?? null;
 
   const [category, setCategory] = useState<AuditCategory>("all");
   const [copiedAudit, setCopiedAudit] = useState(false);
@@ -137,6 +158,65 @@ export const XRayPanel: React.FC = () => {
   const [loadingArtifactList, setLoadingArtifactList] = useState(false);
   const [artifactData, setArtifactData] = useState<ArtifactReadResult | null>(null);
   const [loadingArtifact, setLoadingArtifact] = useState(false);
+
+  // 本地工作区目录浏览器状态（类 Codex / Antigravity 文件侧栏）
+  const [wsSubdir, setWsSubdir] = useState("");
+  const [wsEntries, setWsEntries] = useState<WorkspaceEntryDTO[]>([]);
+  const [wsFilter, setWsFilter] = useState("");
+  const [wsLoadingTree, setWsLoadingTree] = useState(false);
+  const [wsPreview, setWsPreview] = useState<WorkspaceFilePreviewDTO | null>(null);
+  const [wsLoadingFile, setWsLoadingFile] = useState(false);
+  const [wsReloadNonce, setWsReloadNonce] = useState(0);
+
+  // 切换会话或工作区目录时重置子目录与预览
+  useEffect(() => {
+    setWsSubdir("");
+    setWsFilter("");
+    setWsPreview(null);
+    setWsEntries([]);
+  }, [currentSessionId, workspacePath]);
+
+  useEffect(() => {
+    if (!currentSessionId || !workspacePath || inspectorTab !== "files") return;
+    let active = true;
+    setWsLoadingTree(true);
+    lucidApi
+      .listSessionWorkspaceFiles(currentSessionId, wsSubdir)
+      .then((res) => {
+        if (active) setWsEntries(res.entries);
+      })
+      .catch((err) => {
+        if (active) {
+          setWsEntries([]);
+          pushToast("error", err instanceof Error ? err.message : "读取本地工作区目录失败");
+        }
+      })
+      .finally(() => {
+        if (active) setWsLoadingTree(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [currentSessionId, workspacePath, inspectorTab, wsSubdir, wsReloadNonce, pushToast]);
+
+  const handleOpenWsFile = async (relativePath: string) => {
+    if (!currentSessionId) return;
+    setWsLoadingFile(true);
+    try {
+      const data = await lucidApi.previewSessionWorkspaceFile(currentSessionId, relativePath, 1, 260);
+      setWsPreview(data);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "预览工作区文件失败");
+    } finally {
+      setWsLoadingFile(false);
+    }
+  };
+
+  const filteredWsEntries = useMemo(() => {
+    const q = wsFilter.trim().toLowerCase();
+    if (!q) return wsEntries;
+    return wsEntries.filter((e) => e.name.toLowerCase().includes(q));
+  }, [wsEntries, wsFilter]);
 
   // 拉取当前会话的全部大引用证据列表，让「证据」页签随时可直接挑选浏览
   useEffect(() => {
@@ -258,6 +338,7 @@ export const XRayPanel: React.FC = () => {
     icon: React.ComponentType<{ className?: string }>;
   }> = [
     { id: "timeline", label: "轨迹", icon: ScanEye },
+    { id: "files", label: "文件", icon: FolderOpen },
     { id: "dag", label: "协作", icon: GitBranch },
     { id: "memory", label: "记忆", icon: Brain },
     { id: "artifact", label: "证据", icon: FileCode2 },
@@ -303,7 +384,7 @@ export const XRayPanel: React.FC = () => {
   };
 
   return (
-    <aside className="w-[384px] shrink-0 h-full flex flex-col liquid-glass rounded-[28px] overflow-hidden">
+    <aside className="w-full h-full flex flex-col liquid-glass rounded-[28px] overflow-hidden">
       {/* 审计台顶栏 */}
       <div className="px-4 pt-3.5 pb-3 border-b border-[var(--divider)] space-y-3">
         <div className="flex items-center justify-between gap-2">
@@ -353,8 +434,8 @@ export const XRayPanel: React.FC = () => {
           </div>
         </div>
 
-        {/* 4 维度审计分段滑块 */}
-        <div className="relative grid grid-cols-4 p-1 rounded-full bg-[var(--accent-soft)] border border-[var(--divider)]">
+        {/* 5 维度审计与工作区分段滑块 */}
+        <div className="relative grid grid-cols-5 p-1 rounded-full bg-[var(--accent-soft)] border border-[var(--divider)]">
           {tabs.map((tab) => {
             const Icon = tab.icon;
             const active = inspectorTab === tab.id;
@@ -544,6 +625,256 @@ export const XRayPanel: React.FC = () => {
                   );
                 })}
               </div>
+            )}
+          </div>
+        )}
+
+        {/* 1B. 本地工作区文件浏览与引用（类 Codex / Antigravity 项目面板） */}
+        {inspectorTab === "files" && (
+          <div className="space-y-3">
+            {!workspacePath ? (
+              <div className="py-14 text-center space-y-3 px-4">
+                <FolderPlus className="w-8 h-8 mx-auto text-[var(--text-tertiary)] opacity-45" />
+                <div className="space-y-1">
+                  <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                    当前对话尚未挂载本地目录
+                  </div>
+                  <div className="text-[11.5px] text-[var(--text-tertiary)] leading-relaxed">
+                    选择一个本地项目文件夹后，你可以直接浏览目录树，Lucid 也能安全读取、搜索并在人工确认后修改其中的工作文件。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void pickAndBindCurrentWorkspace()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[var(--accent)] text-[var(--accent-fg)] text-[12px] font-semibold hover:opacity-85 cursor-pointer"
+                >
+                  <FolderPlus className="w-3.5 h-3.5" />
+                  <span>选择本地文件夹</span>
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="rounded-2xl liquid-pill p-3 space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[12.5px] font-bold text-[var(--text-primary)] truncate flex items-center gap-1.5">
+                        <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{extractFolderBasename(workspacePath)}</span>
+                      </div>
+                      <div
+                        className="text-[10.5px] font-mono text-[var(--text-tertiary)] truncate mt-0.5"
+                        title={workspacePath}
+                      >
+                        {workspacePath}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setWsReloadNonce((n) => n + 1)}
+                      className="p-1.5 rounded-full hover:bg-[var(--accent-soft)] text-[var(--text-secondary)] cursor-pointer shrink-0"
+                      title="刷新目录"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${wsLoadingTree ? "animate-spin" : ""}`} />
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 flex-wrap pt-1 border-t border-[var(--divider)]">
+                    <button
+                      type="button"
+                      onClick={() => void pickAndBindCurrentWorkspace()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--accent-soft)] text-[11px] font-medium text-[var(--text-primary)] hover:opacity-80 cursor-pointer"
+                    >
+                      <FolderPlus className="w-3 h-3" />
+                      <span>切换目录</span>
+                    </button>
+                    {currentSession?.memory_scope && currentSession.memory_scope !== "global" && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openSettings("memory", "facts", "", currentSession.memory_scope)
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--accent-soft)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                        title="查看与管理此项目专属的长期记忆"
+                      >
+                        <Brain className="w-3 h-3" />
+                        <span>项目记忆</span>
+                      </button>
+                    )}
+                    {desktopBridge.isDesktop() && (
+                      <button
+                        type="button"
+                        onClick={() => void desktopBridge.openFolderPath(workspacePath)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--accent-soft)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        <span>资源管理器</span>
+                      </button>
+                    )}
+                    {currentSessionId && (
+                      <button
+                        type="button"
+                        onClick={() => void bindSessionWorkspace(currentSessionId, null)}
+                        className="ml-auto inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] text-[var(--text-tertiary)] hover:text-rose-500 cursor-pointer"
+                        title="解除此对话与本地目录的关联"
+                      >
+                        <Unlink className="w-3 h-3" />
+                        <span>解绑</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* 面包屑与搜索过滤 */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-[11px] font-mono text-[var(--text-secondary)] px-1 flex-wrap">
+                    {wsSubdir && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const parts = wsSubdir.split("/").filter(Boolean);
+                          parts.pop();
+                          setWsSubdir(parts.join("/"));
+                          setWsPreview(null);
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-[var(--accent-fg)] cursor-pointer"
+                      >
+                        <ArrowLeft className="w-3 h-3" />
+                        <span>上级</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWsSubdir("");
+                        setWsPreview(null);
+                      }}
+                      className="hover:underline cursor-pointer font-semibold"
+                    >
+                      /
+                    </button>
+                    {wsSubdir && <span className="truncate">{wsSubdir}</span>}
+                  </div>
+
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={wsFilter}
+                      onChange={(e) => setWsFilter(e.target.value)}
+                      placeholder="筛选当前目录文件…"
+                      className="w-full pl-8 pr-3 py-1.5 rounded-full liquid-pill text-[12px] text-[var(--text-primary)] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* 目录与文件列表 */}
+                <div className="rounded-2xl liquid-pill p-1.5 max-h-[240px] overflow-y-auto space-y-0.5">
+                  {wsLoadingTree ? (
+                    <div className="py-8 text-center text-[12px] text-[var(--text-tertiary)]">
+                      正在扫描目录…
+                    </div>
+                  ) : filteredWsEntries.length === 0 ? (
+                    <div className="py-8 text-center text-[12px] text-[var(--text-tertiary)]">
+                      当前目录无匹配项
+                    </div>
+                  ) : (
+                    filteredWsEntries.map((entry) => {
+                      const active = wsPreview?.relative_path === entry.relative_path;
+                      return (
+                        <button
+                          key={entry.relative_path}
+                          type="button"
+                          onClick={() => {
+                            if (entry.is_dir) {
+                              setWsSubdir(entry.relative_path);
+                              setWsFilter("");
+                              setWsPreview(null);
+                            } else {
+                              void handleOpenWsFile(entry.relative_path);
+                            }
+                          }}
+                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-left text-[12px] transition-colors cursor-pointer ${
+                            active
+                              ? "bg-[var(--accent)] text-[var(--accent-fg)] font-semibold"
+                              : "hover:bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                          }`}
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            {entry.is_dir ? (
+                              <Folder className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                            ) : (
+                              <FileText className="w-3.5 h-3.5 shrink-0 opacity-70" />
+                            )}
+                            <span className="truncate">{entry.name}</span>
+                          </span>
+                          {entry.is_dir ? (
+                            <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-55" />
+                          ) : entry.size_bytes != null ? (
+                            <span className="font-mono text-[10px] opacity-65 shrink-0">
+                              {entry.size_bytes < 1024
+                                ? `${entry.size_bytes}B`
+                                : `${(entry.size_bytes / 1024).toFixed(1)}K`}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+
+                {/* 选中文件原文预览 + 一键引用到对话 */}
+                {wsLoadingFile ? (
+                  <div className="py-6 flex items-center justify-center gap-2 text-[12px] text-[var(--text-tertiary)]">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>正在读取文件内容…</span>
+                  </div>
+                ) : wsPreview ? (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2 px-1">
+                      <span
+                        className="font-mono text-[11px] font-semibold text-[var(--text-primary)] truncate"
+                        title={wsPreview.relative_path}
+                      >
+                        {wsPreview.relative_path}（{wsPreview.total_lines} 行）
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            insertIntoComposer(
+                              `请阅读工作区文件 \`${wsPreview.relative_path}\` 并帮我分析：`
+                            );
+                            pushToast("success", `已引用 ${wsPreview.relative_path} 到输入框`);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--accent)] text-[var(--accent-fg)] text-[11px] font-semibold cursor-pointer"
+                          title="将此文件路径插入下方对话框"
+                        >
+                          <MessageSquarePlus className="w-3 h-3" />
+                          <span>引用到对话</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard
+                              .writeText(wsPreview.relative_path)
+                              .then(() => pushToast("success", "已复制相对路径"))
+                              .catch(() => {});
+                          }}
+                          className="p-1.5 rounded-full bg-[var(--accent-soft)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                          title="复制相对路径"
+                        >
+                          <Copy className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                    <div className="rounded-2xl bg-[var(--code-bg)] border border-[var(--code-border)] overflow-auto max-h-[300px]">
+                      <pre className="m-0 p-3 font-mono text-[11px] leading-relaxed text-[var(--text-primary)] whitespace-pre">
+                        {wsPreview.content}
+                      </pre>
+                    </div>
+                  </div>
+                ) : null}
+              </>
             )}
           </div>
         )}
