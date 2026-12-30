@@ -13,6 +13,8 @@ class EventType(StrEnum):
 
     LLM_INPUT = "llm_input"
     MEMORY_RECALL = "memory_recall"
+    SKILL_LOADED = "skill_loaded"
+    TOOL_ROUTED = "tool_routed"
     TOOL_CALL = "tool_call"
     APPROVAL_REQUIRED = "approval_required"
     APPROVAL_RESOLVED = "approval_resolved"
@@ -31,7 +33,7 @@ class MemoryRecallItem(BaseModel):
 
 
 class LucidEvent(BaseModel):
-    """单条透明可观测事件（同时支撑实时 WebSocket 推送与历史 JSONL 回放）。"""
+    """单条透明可观测事件（同时支撑实时 WebSocket 推送与历史 PG 回放）。"""
 
     event_id: str = Field(
         default_factory=lambda: uuid4().hex,
@@ -49,6 +51,9 @@ class LucidEvent(BaseModel):
     step_index: int = Field(default=0, ge=0, description="同一 run_id 内的递增步骤序号")
     parent_run_id: Optional[str] = Field(
         default=None, description="父链路 ID（用于子 Agent 或定时任务关联）"
+    )
+    node_id: Optional[str] = Field(
+        default=None, description="DAG 节点标识（Phase 4 多 Agent 编排启用）"
     )
     duration_ms: Optional[int] = Field(
         default=None, ge=0, description="当前步骤耗时（毫秒，可选）"

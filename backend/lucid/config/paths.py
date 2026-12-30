@@ -1,4 +1,4 @@
-"""本地工作区目录与文件路径统一管理。"""
+"""本地工作区目录与可读配置文件路径统一管理。"""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -6,7 +6,7 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class WorkspacePaths:
-    """集中定义 workspace/ 下的所有运行时目录与关键文件位置。"""
+    """集中定义 workspace/ 下的本地目录与可读配置文件位置（核心结构化数据已统一迁至 PostgreSQL）。"""
 
     root: Path
 
@@ -19,16 +19,16 @@ class WorkspacePaths:
         return self.root / "personas"
 
     @property
+    def skills_dir(self) -> Path:
+        return self.root / "skills"
+
+    @property
     def logs_dir(self) -> Path:
         return self.root / "logs"
 
     @property
-    def state_db_path(self) -> Path:
-        return self.root / "state.sqlite3"
-
-    @property
-    def memory_db_path(self) -> Path:
-        return self.memory_dir / "memory.sqlite3"
+    def drafts_dir(self) -> Path:
+        return self.root / "drafts"
 
     @property
     def profile_path(self) -> Path:
@@ -42,16 +42,14 @@ class WorkspacePaths:
     def mcp_config_path(self) -> Path:
         return self.root / "mcp_servers.json"
 
-    @property
-    def tasks_db_path(self) -> Path:
-        return self.root / "tasks.sqlite3"
-
     def ensure_dirs(self) -> None:
         """按需创建所有运行时基础目录（幂等操作）。"""
         for directory in (
             self.root,
             self.memory_dir,
             self.personas_dir,
+            self.skills_dir,
             self.logs_dir,
+            self.drafts_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)

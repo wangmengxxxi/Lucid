@@ -19,6 +19,9 @@ def test_health_check_endpoint(client: TestClient, test_settings: AppSettings) -
     assert data["app_name"] == "Lucid"
     assert data["version"] == __version__
     assert data["env"] == "test"
+    assert data["database_target"] == test_settings.masked_database_url()
+    assert "***" in data["database_target"]
+    assert data["database_connected"] is True
     assert data["workspace_dir"] == str(test_settings.workspace_dir)
     assert data["workspace_ready"] is True
     assert data["server_time"]

@@ -1,0 +1,162 @@
+"""会话元数据仓储（PostgreSQL 实现 + 测试用内存实现）。"""
+
+from datetime import datetime, timezone
+from typing import Optional, Protocol
+from uuid import uuid4
+
+from psycopg_pool import AsyncConnectionPool
+
+from lucid.schemas import SessionInfo
+
+
+class SessionStore(Protocol):
+    """会话元数据仓储接口。"""
+
+    async def create(self, *, title: str = "新对话", persona: str = "default", session_id: Optional[str] = None) -> SessionInfo: ...
+
+    async def get(self, session_id: str) -> Optional[SessionInfo]: ...
+
+    async def list_all(self, *, limit: int = 100) -> list[SessionInfo]: ...
+
+    async def touch(self, session_id: str, *, new_title: Optional[str] = None) -> Optional[SessionInfo]: ...
+
+    async def delete(self, session_id: str) -> bool: ...
+
+
+class PostgresSessionStore:
+    """基于 PostgreSQL lucid_sessions 表的会话仓储。"""
+
+    def __init__(self, pool: AsyncConnectionPool) -> None:
+        self._pool = pool
+
+    async def create(
+        self,
+        *,
+        title: str = "新对话",
+        persona: str = "default",
+        session_id: Optional[str] = None,
+    ) -> SessionInfo:
+        sid = session_id or f"sess_{uuid4().hex[:12]}"
+        now = datetime.now(timezone.utc)
+        sql = """
+            INSERT INTO lucid_sessions (session_id, title, persona, created_at, updated_at)
+            VALUES (%s, %s, %s, %s, %s)
+            RETURNING session_id, title, persona, created_at, updated_at
+        """
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, (sid, title, persona, now, now))
+            row = await cur.fetchone()
+        return self._row_to_session(row)
+
+    async def get(self, session_id: str) -> Optional[SessionInfo]:
+        sql = """
+            SELECT session_id, title, persona, created_at, updated_at
+            FROM lucid_sessions
+            WHERE session_id = %s
+        """
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, (session_id,))
+            row = await cur.fetchone()
+        return self._row_to_session(row) if row else None
+
+    async def list_all(self, *, limit: int = 100) -> list[SessionInfo]:
+        capped = max(1, min(limit, 500))
+        sql = """
+            SELECT session_id, title, persona, created_at, updated_at
+            FROM lucid_sessions
+            ORDER BY updated_at DESC
+            LIMIT %s
+        """
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, (capped,))
+            rows = await cur.fetchall()
+        return [self._row_to_session(row) for row in rows]
+
+    async def touch(self, session_id: str, *, new_title: Optional[str] = None) -> Optional[SessionInfo]:
+        now = datetime.now(timezone.utc)
+        if new_title is not None:
+            sql = """
+                UPDATE lucid_sessions
+                SET updated_at = %s, title = %s
+                WHERE session_id = %s
+                RETURNING session_id, title, persona, created_at, updated_at
+            """
+            params = (now, new_title, session_id)
+        else:
+            sql = """
+                UPDATE lucid_sessions
+                SET updated_at = %s
+                WHERE session_id = %s
+                RETURNING session_id, title, persona, created_at, updated_at
+            """
+            params = (now, session_id)
+
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, params)
+            row = await cur.fetchone()
+        return self._row_to_session(row) if row else None
+
+    async def delete(self, session_id: str) -> bool:
+        sql = "DELETE FROM lucid_sessions WHERE session_id = %s"
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, (session_id,))
+            return (cur.rowcount or 0) > 0
+
+    @staticmethod
+    def _row_to_session(row: dict) -> SessionInfo:
+        return SessionInfo(
+            session_id=row["session_id"],
+            title=row["title"],
+            persona=row["persona"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+
+class InMemorySessionStore:
+    """单元测试专用内存会话仓储。"""
+
+    def __init__(self) -> None:
+        self._sessions: dict[str, SessionInfo] = {}
+
+    async def create(
+        self,
+        *,
+        title: str = "新对话",
+        persona: str = "default",
+        session_id: Optional[str] = None,
+    ) -> SessionInfo:
+        sid = session_id or f"sess_{uuid4().hex[:12]}"
+        now = datetime.now(timezone.utc)
+        info = SessionInfo(
+            session_id=sid,
+            title=title,
+            persona=persona,
+            created_at=now,
+            updated_at=now,
+        )
+        self._sessions[sid] = info
+        return info
+
+    async def get(self, session_id: str) -> Optional[SessionInfo]:
+        return self._sessions.get(session_id)
+
+    async def list_all(self, *, limit: int = 100) -> list[SessionInfo]:
+        items = sorted(self._sessions.values(), key=lambda s: s.updated_at, reverse=True)
+        return items[: max(1, min(limit, 500))]
+
+    async def touch(self, session_id: str, *, new_title: Optional[str] = None) -> Optional[SessionInfo]:
+        info = self._sessions.get(session_id)
+        if info is None:
+            return None
+        updated = info.model_copy(
+            update={
+                "updated_at": datetime.now(timezone.utc),
+                "title": new_title if new_title is not None else info.title,
+            }
+        )
+        self._sessions[session_id] = updated
+        return updated
+
+    async def delete(self, session_id: str) -> bool:
+        return self._sessions.pop(session_id, None) is not None

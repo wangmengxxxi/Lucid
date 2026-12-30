@@ -4,8 +4,9 @@ from functools import lru_cache
 import json
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # backend/lucid/config/settings.py -> 项目根目录 Lucid/
@@ -34,10 +35,18 @@ class AppSettings(BaseSettings):
         default="INFO", description="日志级别"
     )
 
-    # 本地数据目录
+    # PostgreSQL 持久化配置
+    database_url: str = Field(
+        default="postgresql://postgres:postgres@127.0.0.1:5432/lucid",
+        description="PostgreSQL 连接字符串（如 postgresql://user:pass@host:5432/lucid）",
+    )
+    db_pool_min_size: int = Field(default=1, ge=1, le=50, description="连接池最小连接数")
+    db_pool_max_size: int = Field(default=10, ge=1, le=100, description="连接池最大连接数")
+
+    # 本地工作区目录（存放本地可读 Markdown 人设/核心画像、MCP 配置与可选日志）
     workspace_dir: Path = Field(
         default=_PROJECT_ROOT / "workspace",
-        description="本地运行时数据目录（记忆、状态库、日志、MCP 配置）",
+        description="本地配置文件与可读记忆目录",
     )
 
     # 默认大模型配置（Phase 1 启用）
@@ -66,10 +75,35 @@ class AppSettings(BaseSettings):
             return [item.strip() for item in raw.split(",") if item.strip()]
         return value
 
+    @field_validator("database_url", mode="after")
+    @classmethod
+    def _validate_database_url(cls, value: str) -> str:
+        raw = value.strip()
+        if not (raw.startswith("postgresql://") or raw.startswith("postgres://")):
+            raise ValueError("database_url 必须以 postgresql:// 或 postgres:// 开头")
+        return raw
+
     @field_validator("workspace_dir", mode="after")
     @classmethod
     def _resolve_workspace_dir(cls, value: Path) -> Path:
         return value.expanduser().resolve()
+
+    @model_validator(mode="after")
+    def _validate_pool_bounds(self) -> "AppSettings":
+        if self.db_pool_min_size > self.db_pool_max_size:
+            raise ValueError("db_pool_min_size 不能大于 db_pool_max_size")
+        return self
+
+    def masked_database_url(self) -> str:
+        """返回隐藏密码后的数据库连接串，安全用于启动日志与健康检查。"""
+        parts = urlsplit(self.database_url)
+        if not parts.password:
+            return self.database_url
+        host_port = parts.hostname or ""
+        if parts.port:
+            host_port = f"{host_port}:{parts.port}"
+        user_part = f"{parts.username}:***@" if parts.username else "***@"
+        return urlunsplit((parts.scheme, f"{user_part}{host_port}", parts.path, parts.query, parts.fragment))
 
 
 @lru_cache(maxsize=1)

@@ -31,6 +31,8 @@ class HealthData(BaseModel):
     app_name: str = Field(description="应用名称")
     version: str = Field(description="当前版本号")
     env: str = Field(description="运行环境")
+    database_target: str = Field(description="脱敏后的 PostgreSQL 目标地址")
+    database_connected: bool = Field(default=False, description="PostgreSQL 数据库实时连通状态")
     workspace_dir: str = Field(description="本地工作区路径")
     workspace_ready: bool = Field(description="工作区目录是否已初始化就绪")
     server_time: datetime = Field(
