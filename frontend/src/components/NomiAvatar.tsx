@@ -290,16 +290,18 @@ export const NomiAvatar: React.FC<NomiAvatarProps> = ({
               />
             </>
           ) : (
-            /* 常态 / 思考态：经典 NOMI 竖椭圆胶囊发光双眼 + 自动眨眼压缩 */
+            /* 常态 / 思考态：经典 NOMI 空心白边竖椭圆发光双眼（一圈白边镂空）+ 自动眨眼压缩 */
             <>
               <motion.rect
-                x="19.8"
-                y={isThinking ? 26.2 : 24.4}
-                width="6.8"
-                height={isThinking ? 11.4 : 14.4}
-                rx="3.4"
-                fill="#ffffff"
-                style={{ transformOrigin: "23.2px 31.6px" }}
+                x="15.75"
+                y={isThinking ? 26.3 : 25.25}
+                width="8.5"
+                height={isThinking ? 11.4 : 13.5}
+                rx="4.25"
+                fill="none"
+                stroke="#ffffff"
+                strokeWidth="2.3"
+                style={{ transformOrigin: "20px 32px" }}
                 animate={{
                   scaleY: isBlinking ? 0.1 : isThinking ? [1, 0.86, 1] : 1,
                 }}
@@ -312,13 +314,15 @@ export const NomiAvatar: React.FC<NomiAvatarProps> = ({
                 }
               />
               <motion.rect
-                x="37.4"
-                y={isThinking ? 26.2 : 24.4}
-                width="6.8"
-                height={isThinking ? 11.4 : 14.4}
-                rx="3.4"
-                fill="#ffffff"
-                style={{ transformOrigin: "40.8px 31.6px" }}
+                x="39.75"
+                y={isThinking ? 26.3 : 25.25}
+                width="8.5"
+                height={isThinking ? 11.4 : 13.5}
+                rx="4.25"
+                fill="none"
+                stroke="#ffffff"
+                strokeWidth="2.3"
+                style={{ transformOrigin: "44px 32px" }}
                 animate={{
                   scaleY: isBlinking ? 0.1 : isThinking ? [0.86, 1, 0.86] : 1,
                 }}
@@ -331,24 +335,15 @@ export const NomiAvatar: React.FC<NomiAvatarProps> = ({
                 }
               />
 
-              {/* 思考态底部轻微呼吸小点；常态极简留白或微弧 */}
-              {isThinking ? (
+              {/* 思考态底部轻微呼吸小点；常态保持纯净空心双目 */}
+              {isThinking && (
                 <motion.circle
                   cx="32"
-                  cy="42.5"
-                  r="1.9"
+                  cy="44.2"
+                  r="1.7"
                   fill="#ffffff"
                   animate={{ opacity: [0.35, 1, 0.35], scale: [0.85, 1.15, 0.85] }}
                   transition={{ repeat: Infinity, duration: 1.1, ease: "easeInOut" }}
-                />
-              ) : (
-                <path
-                  d="M 29.6 42.2 Q 32 43.8 34.4 42.2"
-                  fill="none"
-                  stroke="#ffffff"
-                  strokeWidth="1.7"
-                  strokeLinecap="round"
-                  opacity="0.55"
                 />
               )}
             </>

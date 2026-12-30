@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Lucid">
+  <defs>
+    <radialGradient id="sphere" cx="35%" cy="26%" r="72%">
+      <stop offset="0%" stop-color="#32333A"/>
+      <stop offset="46%" stop-color="#141418"/>
+      <stop offset="100%" stop-color="#060608"/>
+    </radialGradient>
+    <linearGradient id="gloss" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="55%" stop-color="#94A3B8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+    </linearGradient>
+    <filter id="eyeGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="2.0" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  <circle cx="64" cy="64" r="59" fill="url(#sphere)" stroke="url(#rim)" stroke-width="2"/>
+  <circle cx="64" cy="65.5" r="50.5" fill="#08080A"/>
+  <ellipse cx="64" cy="34" rx="35" ry="16" fill="url(#gloss)"/>
+  <g filter="url(#eyeGlow)">
+    <rect x="31.5" y="50.5" width="17" height="27" rx="8.5" fill="none" stroke="#FFFFFF" stroke-width="4.6"/>
+    <rect x="79.5" y="50.5" width="17" height="27" rx="8.5" fill="none" stroke="#FFFFFF" stroke-width="4.6"/>
+  </g>
+</svg>
