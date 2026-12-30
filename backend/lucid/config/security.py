@@ -21,7 +21,7 @@ def _extract_host_without_port(raw_host: str) -> str:
 
 def build_allowed_hosts(settings: AppSettings) -> set[str]:
     """返回允许访问本地后端的 Host 白名单（阻断恶意域名 DNS Rebinding）。"""
-    allowed = {"127.0.0.1", "localhost", "::1", "testserver"}
+    allowed = {"127.0.0.1", "localhost", "::1", "testserver", "tauri.localhost"}
     configured = _extract_host_without_port(settings.host)
     if configured and configured not in ("0.0.0.0", "::"):
         allowed.add(configured)
@@ -33,8 +33,13 @@ def build_allowed_hosts(settings: AppSettings) -> set[str]:
 
 
 def build_allowed_origins(settings: AppSettings) -> set[str]:
-    """返回允许跨域/WebSocket 握手的 Origin 白名单。"""
-    allowed = {o.strip().rstrip("/").lower() for o in settings.cors_origins if o.strip()}
+    """返回允许跨域/WebSocket 握手的 Origin 白名单（默认兼容 Windows/macOS Tauri 2 桌面端）。"""
+    allowed = {
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+        *(o.strip().rstrip("/").lower() for o in settings.cors_origins if o.strip()),
+    }
     port = settings.port
     for h in ("127.0.0.1", "localhost", settings.host.strip().lower()):
         if h and h not in ("0.0.0.0", "::"):

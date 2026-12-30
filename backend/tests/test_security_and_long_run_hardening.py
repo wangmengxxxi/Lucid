@@ -128,6 +128,20 @@ def test_h1_http_security_middleware_and_ws_origin_token(tmp_path: Path) -> None
             ws.send_json({"type": "ping"})
             assert ws.receive_json() == {"type": "pong"}
 
+        # 6. Windows Tauri 2 桌面端默认 Origin (http://tauri.localhost) 必须放行 REST 与 WS
+        tauri_resp = client.get(
+            "/api/sessions",
+            headers={**auth_headers, "Origin": "http://tauri.localhost"},
+        )
+        assert tauri_resp.status_code == 200
+        assert tauri_resp.headers.get("access-control-allow-origin") == "http://tauri.localhost"
+        with client.websocket_connect(
+            f"/api/ws/{sid}?token=top-secret-local-token-123",
+            headers={"Origin": "http://tauri.localhost"},
+        ) as ws_tauri:
+            ws_tauri.send_json({"type": "ping"})
+            assert ws_tauri.receive_json() == {"type": "pong"}
+
 
 def test_h1_mcp_blocks_secret_env_interpolation_and_shell_commands(tmp_path: Path) -> None:
     paths = WorkspacePaths(root=tmp_path / "ws_mcp_sec")

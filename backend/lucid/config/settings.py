@@ -159,6 +159,8 @@ class AppSettings(BaseSettings):
             "http://localhost:5173",
             "http://127.0.0.1:5173",
             "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
         ],
         description="允许访问本地后台的前端源列表",
     )
