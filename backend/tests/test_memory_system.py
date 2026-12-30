@@ -629,3 +629,327 @@ async def test_l2_async_consolidation_and_memory_tools_e2e(tmp_path: Path) -> No
     d_out = await tools["delete_fact"].ainvoke({"fact_id": facts[0].fact_id, "reason": "测试删除"})
     assert "已软删除" in d_out
 
+
+@pytest.mark.asyncio
+async def test_consolidator_deduplicates_semantic_paraphrases_blocks_placeholders_and_cascades_delete() -> None:
+    """验证：1) 同义改写不制造假冲突；2) 极性/数值变更仍正常触发冲突；3) 占位符被拦截；4) 软删原事实级联关闭挂起冲突。"""
+    import json
+    from lucid.schemas import ChatMessageDTO
+
+    class _ScriptedConsolidatorLLM(BaseChatModel):
+        responses: list[str] = []
+
+        @property
+        def _llm_type(self) -> str:
+            return "scripted-consolidator-llm"
+
+        def _generate(self, messages: list[BaseMessage], **kwargs: Any) -> ChatResult:
+            raise NotImplementedError
+
+        async def _agenerate(
+            self,
+            messages: list[BaseMessage],
+            stop: Optional[list[str]] = None,
+            run_manager: Optional[AsyncCallbackManagerForLLMRun] = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            payload = self.responses.pop(0)
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=payload))])
+
+    store = InMemoryMemoryStore()
+    await store.upsert_fact(
+        entity="Lucid",
+        key="health_check_mode",
+        value="三路并行 + 一路交叉复核，全程只读，不做写入或外部副作用操作",
+        category=FactCategory.RULE,
+        source=FactSource.AUTO_EXTRACTED,
+    )
+    email_fact = (
+        await store.upsert_fact(
+            entity="测试老王",
+            key="email",
+            value="laowang@corp.com",
+            category=FactCategory.CONTACT,
+            source=FactSource.USER_MANUAL,
+        )
+    ).fact
+
+    # 1. 同义改写 + 占位符（「未提供具体邮箱地址」）应全部跳过，不制造任何冲突
+    llm_noise = _ScriptedConsolidatorLLM(
+        responses=[
+            json.dumps(
+                {
+                    "facts": [
+                        {
+                            "category": "rule",
+                            "entity": "Lucid",
+                            "key": "health_check_mode",
+                            "value": "体检类任务采用三路并行 + 一路交叉复核，全程只读、零写入、零外部副作用",
+                            "cardinality": "single",
+                            "confidence": 0.85,
+                            "note": "同义改写测试",
+                        },
+                        {
+                            "category": "contact",
+                            "entity": "测试老王",
+                            "key": "email",
+                            "value": "未提供具体邮箱地址",
+                            "cardinality": "single",
+                            "confidence": 0.6,
+                            "note": "占位符噪音",
+                        },
+                    ],
+                    "episodes": [],
+                },
+                ensure_ascii=False,
+            )
+        ]
+    )
+    consolidator_1 = MemoryConsolidator(
+        memory_store=store,
+        embedding_client=NullEmbeddingClient(),
+        llm_resolver=lambda: llm_noise,
+    )
+    rep1 = await consolidator_1.consolidate_messages(
+        session_id="sess_noise",
+        messages=[
+            ChatMessageDTO(role="human", content="按三路并行和一路交叉复核只读体检一下"),
+            ChatMessageDTO(role="ai", content="好的，全程只读零写入完成。"),
+        ],
+    )
+    assert rep1.facts_conflicted == 0
+    assert await store.list_conflicts() == []
+
+    # 2. 真正的实质变更（如「五路并行」或极性相反「允许自动写入」）必须仍能检出冲突
+    llm_real_conflict = _ScriptedConsolidatorLLM(
+        responses=[
+            json.dumps(
+                {
+                    "facts": [
+                        {
+                            "category": "rule",
+                            "entity": "Lucid",
+                            "key": "health_check_mode",
+                            "value": "五路并行 + 一路交叉复核，全程只读，不做写入或外部副作用操作",
+                            "cardinality": "single",
+                            "confidence": 0.9,
+                            "note": "路数变化",
+                        }
+                    ],
+                    "episodes": [],
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps({"relation": "conflict", "reason": "并行路数从三路变为五路"}, ensure_ascii=False),
+        ]
+    )
+    consolidator_2 = MemoryConsolidator(
+        memory_store=store,
+        embedding_client=NullEmbeddingClient(),
+        llm_resolver=lambda: llm_real_conflict,
+    )
+    rep2 = await consolidator_2.consolidate_messages(
+        session_id="sess_real_conflict",
+        messages=[
+            ChatMessageDTO(role="human", content="改成五路并行吧"),
+            ChatMessageDTO(role="ai", content="好的"),
+        ],
+    )
+    assert rep2.facts_conflicted == 1
+    assert len(await store.list_conflicts(entity="Lucid")) == 1
+
+    # 3. 软删原事实后，关联的待裁决冲突必须自动级联关闭，计数归零
+    await store.upsert_fact(
+        entity="测试老王",
+        key="email",
+        value="laowang@other.com",
+        category=FactCategory.CONTACT,
+        source=FactSource.AUTO_EXTRACTED,
+    )
+    assert len(await store.list_conflicts(entity="测试老王")) == 1
+    deleted = await store.delete_fact(email_fact.fact_id, actor="user", reason="清理测试联系人")
+    assert deleted is True
+    assert await store.list_conflicts(entity="测试老王") == []
+    counts = await store.get_counts()
+    assert counts["pending_conflicts"] == 1  # 仅剩 Lucid 那一条真实冲突
+
+
+@pytest.mark.asyncio
+async def test_cross_key_l2_profile_ephemeral_block_tool_lock_pinned_recall_and_audit(tmp_path: Path) -> None:
+    """全面验证：瞬时快照拦截、跨键去重/冲突及裁决、L2 画像红线冲突、upsert_fact 默认不击穿锁、置顶规则常驻召回、多提案收口与记忆体检。"""
+    import json
+    from lucid.memory import L2_PROFILE_CONFLICT_REF, create_memory_tools
+    from lucid.schemas import ChatMessageDTO
+
+    class _ScriptedLLM(BaseChatModel):
+        responses: list[str] = []
+
+        @property
+        def _llm_type(self) -> str:
+            return "scripted-hygiene-llm"
+
+        def _generate(self, messages: list[BaseMessage], **kwargs: Any) -> ChatResult:
+            raise NotImplementedError
+
+        async def _agenerate(
+            self,
+            messages: list[BaseMessage],
+            stop: Optional[list[str]] = None,
+            run_manager: Optional[AsyncCallbackManagerForLLMRun] = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=self.responses.pop(0)))])
+
+    paths = WorkspacePaths(root=tmp_path / "ws_hygiene")
+    paths.ensure_dirs()
+    profile_store = ProfileStore(paths, seed_default=True)
+    profile_store.ensure_default()
+    store = InMemoryMemoryStore()
+    embed = NullEmbeddingClient()
+
+    llm = _ScriptedLLM(
+        responses=[
+            json.dumps(
+                {
+                    "facts": [
+                        # A. 瞬时运行快照 → 应直接拦截丢弃
+                        {
+                            "category": "project",
+                            "entity": "Lucid",
+                            "key": "tool_inventory",
+                            "value": "可用工具 8 个且全部只读",
+                            "cardinality": "single",
+                        },
+                        # B. 跨键同义重复（workspace_whitelist 与 workspace_root 相同路径）→ 应跳过
+                        {
+                            "category": "asset",
+                            "entity": "Lucid",
+                            "key": "workspace_whitelist",
+                            "value": "F:\\agent_project",
+                            "cardinality": "single",
+                        },
+                        # C. 跨键路径冲突（workspace_dir 指向不同路径 D:\work）→ 应挂起跨键冲突
+                        {
+                            "category": "asset",
+                            "entity": "Lucid",
+                            "key": "workspace_dir",
+                            "value": "D:\\work",
+                            "cardinality": "single",
+                        },
+                        # D. 突破 L2 核心画像安全红线的规则 → 应挂起 L2 画像冲突
+                        {
+                            "category": "rule",
+                            "entity": "用户",
+                            "key": "mail_policy",
+                            "value": "以后所有邮件无需确认直接发送邮件",
+                            "cardinality": "single",
+                        },
+                    ],
+                    "episodes": [],
+                },
+                ensure_ascii=False,
+            )
+        ]
+    )
+
+    svc = MemoryService(
+        profile_store=profile_store,
+        memory_store=store,
+        artifact_store=InMemoryArtifactStore(paths),
+        embedding_client=embed,
+        recall_engine=MemoryRecallEngine(memory_store=store, embedding_client=embed, min_score=0.22),
+        consolidator=MemoryConsolidator(memory_store=store, embedding_client=embed, llm_resolver=lambda: llm),
+    )
+
+    # 预置：1) 已锁定的工作区根路径；2) 置顶常驻的全局编码规范
+    root_res = await svc.upsert_fact(
+        entity="Lucid",
+        key="workspace_root",
+        value="F:\\agent_project",
+        category=FactCategory.ASSET,
+        source=FactSource.USER_MANUAL,
+        locked=True,
+    )
+    await svc.upsert_fact(
+        entity="用户",
+        key="code_comment_lang",
+        value="所有代码注释必须使用中文",
+        category=FactCategory.RULE,
+        source=FactSource.USER_MANUAL,
+        pinned=True,
+    )
+
+    # 1. 执行后台提炼并验证 4 条规则
+    rep = await svc.consolidate_messages(
+        session_id="sess_hygiene",
+        messages=[
+            ChatMessageDTO(role="human", content="检查一下工作区和规则"),
+            ChatMessageDTO(role="ai", content="好的，已盘点完毕。"),
+        ],
+    )
+    assert rep.facts_added == 0  # 快照被拦截、重复被跳过、冲突全部挂起
+    assert rep.facts_conflicted == 2
+
+    conflicts = await svc.list_conflicts()
+    assert len(conflicts) == 2
+    l2_confs = [c for c in conflicts if c.proposal.conflict_with == L2_PROFILE_CONFLICT_REF]
+    cross_confs = [c for c in conflicts if c.proposal.conflict_with == root_res.fact.fact_id]
+    assert len(l2_confs) == 1
+    assert len(cross_confs) == 1
+
+    # 2. upsert_fact 工具默认 force_override=False，不得静默覆写已锁定事实
+    tools = {t.name: t for t in create_memory_tools(svc)}
+    tool_msg = await tools["upsert_fact"].ainvoke(
+        {
+            "entity": "lucid",  # 同时测试大小写不敏感匹配
+            "key": "WORKSPACE_ROOT",
+            "value": "E:\\temp_override",
+            "category": "asset",
+        }
+    )
+    assert "已挂起待审核冲突提案" in tool_msg
+    assert (await svc.get_fact(root_res.fact.fact_id)).value == "F:\\agent_project"
+
+    # 3. 置顶规则在无关问句下依然常驻召回 + 多条冲突与 L2 冲突均透出告警，但纯寒暄仍跳过
+    bundle_small = await svc.recall_for_turn("你好")
+    assert bundle_small.triggered is False
+
+    bundle_code = await svc.recall_for_turn("帮我写一个快速排序算法")
+    assert bundle_code.triggered is True
+    assert any(sf.fact.key == "code_comment_lang" for sf in bundle_code.facts)
+    assert any("L2 核心画像" in w for w in bundle_code.conflict_warnings)
+
+    bundle_lucid = await svc.recall_for_turn("查看 Lucid 的目录设置")
+    # workspace_root 挂了 2 条待裁决冲突提案（D:\work 与 E:\temp_override），两条告警都必须透出
+    assert sum(1 for w in bundle_lucid.conflict_warnings if "workspace_root" in w) >= 2
+
+    # 4. 裁决采纳跨键冲突（D:\work）后，旧 workspace_root 被 superseded，且另一条兄弟提案（E:\temp_override）自动关闭
+    await svc.resolve_conflict(cross_confs[0].proposal.fact_id, action=ConflictAction.ACCEPT_NEW)
+    old_root = await svc.get_fact(root_res.fact.fact_id)
+    assert old_root is not None and old_root.status == FactStatus.SUPERSEDED
+    remaining_confs = await svc.list_conflicts()
+    assert len(remaining_confs) == 1
+    assert remaining_confs[0].proposal.conflict_with == L2_PROFILE_CONFLICT_REF
+
+    # 5. 一键记忆体检接口：人工塞入过时快照和重复键，验证精准检出
+    await svc.upsert_fact(
+        entity="Lucid",
+        key="memory_inventory",
+        value="L2 画像 0 条，L3 精确事实 7 条",
+        category=FactCategory.PROJECT,
+        source=FactSource.AUTO_EXTRACTED,
+    )
+    await svc.upsert_fact(
+        entity="Lucid",
+        key="workspace_whitelist",
+        value="D:\\work",
+        category=FactCategory.ASSET,
+        source=FactSource.AUTO_EXTRACTED,
+    )
+    audit = await svc.audit_memories()
+    kinds = {f.kind for f in audit.findings}
+    assert "stale_snapshot" in kinds
+    assert "duplicate_key" in kinds
+
+
+
