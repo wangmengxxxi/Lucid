@@ -1,99 +1,248 @@
+<div align="center">
+
+<img src="./assets/logo.svg" alt="Lucid Logo" width="84" height="84" />
+
 # Lucid
 
-> **明晰、透明、常驻本地的个人主动式 AI 管家**
+**基于 LangGraph 与 PostgreSQL 16 的本地可观测 Multi-Agent 运行时**
 
-**Lucid** 是一个完全运行在你本地设备上的个人 AI 助手项目。它以 **Python 后台常驻服务** 为核心大脑，通过 **MCP（Model Context Protocol）** 接入邮件、网络搜索、本地 Codex 代码审查等真实工具，并配合 **Web → Tauri 2（Rust 桌面外壳）** 提供常驻客户端体验。
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](./backend)
+[![FastAPI + LangGraph](https://img.shields.io/badge/Engine-FastAPI%20%2B%20LangGraph-009688?style=flat-square)](./backend/lucid/core)
+[![PostgreSQL 16 + pgvector](https://img.shields.io/badge/Storage-PostgreSQL%2016%20%2B%20pgvector-336791?style=flat-square&logo=postgresql&logoColor=white)](./backend/lucid/memory)
+[![React 19 + TypeScript](https://img.shields.io/badge/Web-React%2019%20%2B%20TypeScript-0F172A?style=flat-square&logo=react&logoColor=61DAFB)](./frontend)
+[![Tauri 2 + Rust](https://img.shields.io/badge/Desktop-Tauri%202%20%2B%20Rust-FFC131?style=flat-square&logo=tauri&logoColor=black)](./desktop)
+[![Tests & Eval](https://img.shields.io/badge/Tests-62%20pytest%20%7C%20319%20Eval-16A34A?style=flat-square)](./BENCHMARKS.md)
 
-## 核心设计理念：三层透明可控
+[项目概述](#项目概述) · [系统架构](#系统架构) · [核心能力与当前实现](#核心能力与当前实现) · [关键机制说明](#关键机制说明) · [执行与可靠性边界](#执行与可靠性边界) · [评测与测试口径](#评测与测试口径) · [快速开始](#快速开始)
 
-区别于“黑盒全自动执行”或“关掉终端就失联”的传统 Agent，Lucid 将**透明可观测**作为第一设计原则：
+</div>
 
-1. **行动透明（Observable Execution）**：每一轮思考、记忆召回、MCP 工具调用参数与返回结果，均以结构化事件流实时可见、可回溯。
-2. **记忆透明（Inspectable Memory）**：长期画像、联系人/项目事实、历史情景记忆与大内容引用全部存储在本地（Markdown + PostgreSQL），人类随时可查看、编辑、锁定、裁决冲突与删除。
-3. **控制透明（Controllable Autonomy）**：只读任务（如定时搜资料、下午三点让 Codex 做只读代码审查）静默执行并主动推送结果；外部副作用动作（如发邮件、修改代码、删除任务）触发人工确认后再放行。
+---
 
-## 技术选型总览
+## 项目概述
 
-| 层次 | 技术栈 | 职责 |
-| :--- | :--- | :--- |
-| **后端引擎** | Python 3.11+ / FastAPI / WebSocket / LangGraph | 本地常驻守护进程、对话编排、状态持久化、接口推送 |
-| **外部扩展** | MCP (`langchain-mcp-adapters` / `mcp`) | 即插即用接入搜索、邮箱、Codex CLI 等本地与外部服务 |
-| **记忆与持久化** | PostgreSQL (`psycopg` + `pgvector`) + 本地 Markdown | 对话 Checkpoint、四层记忆（精确事实 + 混合检索）、定时任务与透明审计事件 |
-| **定时主动** | 后台异步心跳协程 + `winotify` | 定时/循环/Cron 唤醒 Agent 执行任务 + Windows 桌面通知 |
-| **前端与客户端** | React + Tailwind（先本地 Web，后套 **Tauri 2 / Rust** 外壳） | 聊天、实时透明监控时间轴、记忆笔记本、系统托盘与全局快捷键 |
+**Lucid** 是一个运行在本地设备上的 Multi-Agent 编排系统与个人 AI 助手。后端基于 **Python 3.11 + FastAPI + LangGraph + PostgreSQL 16** 实现常驻运行内核，通过原生 **MCP（Model Context Protocol）** 与渐进式 **Skill（`SKILL.md`）** 连接外部与本地工具，前端采用 **React 19 + TypeScript** 提供本地 Web 控制台，并通过 **Tauri 2（Rust）** 封装为 Windows 桌面应用。
 
-## 当前进度
+项目围绕 **可观测的执行链路、受控的工具边界、可治理的长期记忆与可恢复的多 Agent 协作** 展开工程落地：每一次记忆召回、工具路由、上下文压缩、子 Agent 并发调度与高危审批拦截均以强类型事件持久化到 PostgreSQL，支持实时查看、脱敏导出与节点级断点续跑，并配套 319 样本自动化量化评测套件用于持续回归。
 
-- [x] 项目定名（Lucid）与总体规划定稿
-- [x] Phase 0：Python 后端基础骨架搭建（强类型配置、PostgreSQL 配置、透明事件契约、FastAPI 启动与单元测试）
-- [x] Phase 1：核心对话大脑 + 透明事件流（PG 16 自动建库/连接池、`AsyncPostgresSaver`、WebSocket 流式对话与审计回放）
-- [x] Phase 2：原生 MCP 接入（搜索 / 邮件 / Codex / Claude Code / Antigravity 本地 MCP + 可选 Playwright 浏览器模板）+ 渐进式 Skill 机制 + 工具路由与并发执行 + 成功率指标与评测集
-- [x] Phase 3：四层长短期记忆系统（`profile.md` + PG `facts`/`episodes` 权威分级与冲突裁决 + `pg_trgm`/`pgvector` 混合检索降级 + 全量消息解耦 + L0-L3 渐进压缩 + Artifact 大引用）
-- [x] Phase 4A：动态 DAG 多 Agent 编排 + 多 Skill 显式预装 + 多 MCP 最小权限沙盒（主管家自升维 + 显式 `execution_mode`、Kahn 无环校验、`asyncio` 并发调度、条件跳过与有界局部 Replan、`lucid_dag_runs` 回放）
-- [x] Phase 4B：HITL 风险审批门控（PG 显式状态机 + `approve / edit_and_approve / reject` + Schema 二次校验 + 记忆冲突警示 + DAG 节点级恢复）+ 主动心跳定时调度器（零依赖 5 段 Cron + `misfire_policy` + 任务专属会话与独立执行链路）+ Windows 原生桌面通知（`winotify`）
-- [x] Phase 5：本地 Web 控制台（Codex 黑白极简对话工作台 + 高质感瓷白/曜石黑液态玻璃 + 蔚来 NOMI 动态眨眼头像 + 透明审计条与 Lucid Trace 审计台 + 全链路文件上传 + 热插拔添加/JSON导入 MCP + 悬浮「管家设置」弹窗）
-- [x] Phase 5B：后台长任务引擎（PG `lucid_runs` 持久化 + `RunManager` 解耦后台执行与 WebSocket + 刷新/切会话无缝重连 + 多会话并发后台执行 + 运行中「追加引导」与安全取消 + 重启自愈与 DAG 节点级断点续跑 + 长任务完成桌面弹窗）
-- [x] Phase 5C：安全加固 + 记忆冲突深度治理 + 量化评测基准（Host/Origin/Bearer Token 边界 + MCP 环境变量/Shell/SSRF 隔离 + 跨键/跨 L2 画像冲突检测与一键记忆体检 + 四大维度可复现量化 Eval 套件与基准报表）
-- [ ] Phase 6：Tauri 2（Rust）桌面客户端封装（原生文件夹挂载安全读写 + 系统托盘常驻 + 全局快捷键 + 后端托管）
+<p align="center">
+  <img src="./assets/screenshots/01-workspace-overview.png" alt="Lucid 主工作台与执行追踪面板" width="100%" />
+  <br />
+  <sub>▲ 主工作台与执行追踪面板：左侧按本地项目文件夹分组管理会话，中间展示结构化回复与执行摘要条，右侧展示本次运行的统计指标与结构化事件时间轴</sub>
+</p>
 
-## 量化评测基准摘要（详见 [BENCHMARKS.md](./BENCHMARKS.md)）
+---
 
-| 核心维度 | 实测量化指标 |
+## 系统架构
+
+<p align="center">
+  <img src="./assets/architecture.png" alt="Lucid 系统架构总览" width="100%" />
+  <br />
+  <sub>▲ 五层架构总览（矢量源文件见 <a href="./assets/architecture.svg">assets/architecture.svg</a>）</sub>
+</p>
+
+---
+
+## 核心能力与当前实现
+
+| 能力模块 | 当前实现 |
 | :--- | :--- |
-| **四层记忆与冲突治理** | L3 精确事实 & 置顶常驻规则召回 **100% (10/10)** · L4 演进链 Top-1 **100% (4/4)** · 闲聊误召回 **0.0% (0/10)** · 噪音拦截 4/4 & 跨键/L2 冲突检出 2/2 |
-| **16 轮对话 L0→L1→L2 压缩** | 工作上下文 Token 从 `14,710` 逐级降至 L0 `4,428 (-69.9%)` → L0+L1 `1,980 (-86.5%)` → 全管线 `820`（**总计节省 94.4%**），前端历史 100% 完整 |
-| **Artifact 大信息归档** | 80,365 字原始大输出归档为 3,889 字引用卡片（**减容 95.2%**），深处缺陷行精准定位 **100% (3/3)** |
-| **动态 DAG 并发 & 断点续跑** | Kahn 非法拓扑拦截 **7/7** · 最小权限零越权 **5/5** · 3 路扇出 **2.57×** / 5 节点菱形 **2.16×** 并发加速 · 崩溃续跑已完成节点重跑 **0/3**（**9.62×** 恢复提速） |
-| **高负载工具路由 & 真模型决策** | 31→15 工具池剪枝 **-51.6%** 下 Recall@15 **100% (20/20)**（均值 `0.392ms`）；`deepseek-chat` 20 用例首轮准确率 **95.0% (19/20)**，闲聊零误调 **4/4**，高危 `send_email` 零误触 **2/2**（P50 `827ms`） |
+| **状态图对话引擎** | LangGraph `START → agent_node → tools_node → agent_node` 循环；基于 `AsyncPostgresSaver` 持久化 Checkpoint，独立表 `lucid_messages` 保留 100% 原始历史 |
+| **后台长任务解耦** | `RunManager` 将 Agent 后台协程与 WebSocket 连接解耦，状态落盘 `lucid_runs`；支持断线重连、多会话并发、运行中插话纠偏（`steer`）、安全取消与重启自愈 |
+| **动态 DAG 编排** | 复杂任务由 `DAGPlanner` 生成 `TaskPlan`，经 Kahn 算法静态校验后由 `asyncio` 并发调度隔离上下文的 `SubagentRunner`，结果写入共享黑板并持久化 `lucid_dag_runs` |
+| **工具路由剪枝** | `ToolRouter` 根据当前查询语义与核心固定工具将多 MCP 候选池动态裁剪至 Top-K（评测中 `36 → 15` 剪枝 `-58.3%`，Recall@15 `100%`，平均延迟 `0.54ms`） |
+| **HITL 审批门控** | `ApprovalGuard` 按 `READ_ONLY / WRITE / EXTERNAL_SIDE_EFFECT` 分级拦截；高危操作落库 `lucid_approvals`，支持批准、改参二次校验后批准与拒绝，且并发 DAG 中同层只读分支零阻塞 |
+| **四层分层记忆** | L1 工作记忆（四级压缩 `-94%` Token）+ L2 本地 `profile.md`（全局准则）+ L3 PG `lucid_facts`（精确事实、版本修订与冲突裁决）+ L4 PG `lucid_episodes`（`pg_trgm` / `pgvector` RRF 混合检索）+ `Artifact` 大输出归档 |
+| **项目级记忆隔离** | 绑定本地文件夹后按规范化路径派生 `memory_scope`（`project:<name>_<hash>`）；对话融合 `[当前项目, global]` 并隔离其他项目，联系人自动归全局，全局 `locked=True` 事实受权威保护 |
+| **原生 MCP 与技能** | 独立连接池管理多 MCP Server（stdio / Streamable HTTP），内置 6 层沙盒防护、连续失败熔断与热重载；支持 `SKILL.md` 渐进式按需加载与 DAG 子节点显式预装 |
+| **本地工作区沙盒** | 会话级挂载本地目录，提供 `list / read / search / write` 四个工具与右侧目录树预览；基于 `Path.resolve().relative_to` 防穿越并禁读 `.env`，写入操作强制走 HITL 审批 |
+| **结构化行为审计** | 强类型 `LucidEvent` 覆盖召回、路由、压缩、模型输入、工具入出参、DAG 与审批全链路，落盘 `lucid_audit_events` 并经递归脱敏，支持前端筛选与 JSON 导出 |
+| **在线模型切换 & 调度** | `LLMConfigService` 支持多组 OpenAI 兼容模型配置持久化、脱敏展示、连通测试与零重启热切换；`HeartbeatScheduler` 提供零依赖 5 段 Cron 定时唤醒与 `winotify` 系统通知 |
+| **桌面客户端封装** | Tauri 2（Rust）Windows 桌面壳：单实例唤醒、关窗最小化系统托盘、全局快捷键（`Alt+Space` / `Ctrl+Shift+L`），启动自动探活并无窗口托管本地 Python 后端 |
 
-## 后端快速启动（完整闭环）
+---
+
+## 关键机制说明
+
+### 1. 动态 DAG 多 Agent 并发编排与断点续跑
+
+单轮 ReAct 在处理多源调研、并行代码审计等任务时容易串行耗时过长或上下文互相污染。Lucid 支持主管家按复杂度自动升维（或显式指定 `execution_mode=dag`）进入动态 DAG 调度器（`lucid/core/planner.py`、`dag_executor.py`、`subagent.py`）：
+
+1. **静态拓扑校验**：Planner 输出强类型 `TaskPlan` 后，先经 **Kahn 算法**验证无环性，拦截自环、多节点环、超出节点/深度上限以及不存在的 `depends_on` / `input_refs` 幻觉引用。
+2. **最小权限与上下文隔离**：`asyncio` 调度器并发拉起入度为 0 的节点。每个 `SubagentRunner` 拥有独立消息栈，仅获得节点 `tool_scopes` 白名单内工具（永久禁止 `upsert_fact`、`delete_fact`、`delegate_dag_plan` 与修改定时任务），并按需预装多份 `SKILL.md` 规范。
+3. **黑板通信与动态控制**：子节点完成后将精炼摘要与完整输出 `artifact_id` 写入共享黑板；支持基于上游标志位的无 `eval` 条件跳过（如 `n1.high_risk_count==0`）和带 `max_replans` 上限的局部重规划。
+4. **节点级断点续跑**：完整 DAG 计划、节点状态与黑板实时落盘至 `lucid_dag_runs`。中断恢复或审批恢复时，直接复用所有 `SUCCEEDED` 节点产物，仅调度未完成分支，并全链路保持所属会话的 `memory_scope` 与 `workspace_path`。
+
+<p align="center">
+  <img src="./assets/screenshots/02-dag-collaboration.png" alt="4 节点并发 DAG 执行拓扑与单节点审计详情" width="100%" />
+  <br />
+  <sub>▲ 4 节点并发 DAG 执行视图：3 路只读子 Agent 并行完成专项核查后汇聚至第 4 节点输出报告；右侧抽屉展示单节点目标、中文结论摘要与实际调用的工具列表</sub>
+</p>
+
+---
+
+### 2. 风险分级 HITL 审批与工作区写入拦截
+
+为避免副作用操作失控，同时防止整图冻结拖慢并行任务，`ApprovalGuard`（`lucid/core/guard.py`）与 `ApprovalService`（`lucid/service/approval_service.py`）实现了独立的数据库持久化审批状态机：
+
+- **执行前拦截**：命中 `WRITE` 或 `EXTERNAL_SIDE_EFFECT` 风险等级的工具时，拦截器将原始入参、风险说明和过期时间写入 `lucid_approvals`，并向模型返回占位 `ToolMessage` 阻止重复重试；同层只读工具与并行 DAG 分支不受阻塞。
+- **改参二次校验与原子防重放**：前端内嵌表单支持 `approve`、`edit_and_approve`（修改后的参数必须通过目标工具原装 Pydantic `args_schema` 校验）与 `reject`；真正放行前先在 PostgreSQL 中执行 `claim_pending` 原子抢占，确保并发双击仅执行一次。
+- **作用域联动冲突预警**：拦截高危调用时，自动检索 `[memory_scope, "global"]` 下的待裁决记忆冲突；若工具入参命中冲突实体或旧/新值，立即在审批卡片中挂载冲突提示，避免按过时或矛盾参数落盘。
+
+<p align="center">
+  <img src="./assets/screenshots/03-hitl-approval-workspace.png" alt="HITL 表单式审批拦截与本地工作区目录预览" width="100%" />
+  <br />
+  <sub>▲ 中间：`write_workspace_file` 被拦截为待确认卡片，自动挂载关联记忆冲突警示并提供三态裁决；右侧：会话绑定的本地项目目录树与源码只读预览</sub>
+</p>
+
+---
+
+### 3. 四层记忆、上下文压缩与项目级隔离
+
+Lucid 将「会话历史展示」「模型送模窗口」和「长期结构化记忆」解耦管理（`lucid/memory/`）：
+
+- **L1 短期工作记忆与四级压缩**：`lucid_messages` 持久化全量原始消息；每次调用模型前，送模视图按 **L0 大输出归档为 `Artifact`（>3,000 字零 LLM 落盘）→ L1 折叠旧轮工具返回 → L2 滑动窗口 + 固定槽位结构化摘要 → L3 紧急硬截断** 逐级瘦身，16/24 轮长对话 Token 实测压缩 `-94%`。
+- **L2 / L3 / L4 长期记忆治理**：
+  - `L2`（`profile.md`）：人类可直接编辑的全局常驻规则；
+  - `L3`（`lucid_facts`）：精确事实与规则库，具备版本修订留痕（`lucid_memory_revisions`）、占位符与瞬时快照拦截、语义等价去重、同主体跨键冲突检测、跨 L2 画像冲突检测及一键「记忆体检」；
+  - `L4`（`lucid_episodes` + `artifacts/`）：情景摘要支持 `pg_trgm` + 可选 `pgvector` RRF 混合检索，并沿 `supersedes_id` 多跳衰减继承（`0.92^hop`）确保多阶段演进链最新结论排在 Top-1。
+- **项目级 `memory_scope` 隔离与融合**：
+  - 会话挂载本地文件夹后自动派生 `project:<folder>_<hash>`，同目录多会话共享项目私库；
+  - 联系人（`contact`）在显式工具与后台提炼两条链路均自动写回 `global`，其余项目事实留在当前 `memory_scope`；
+  - 召回时项目事实优先于全局，但**项目内未锁定的后台自动提炼记录不会静默覆盖同键已锁定（`locked=True`）的全局事实**，而是挂起为待裁决冲突提案；
+  - 记忆体检按 `(scope, entity)` 分组，避免不同项目同名实体跨作用域误报冲突。
+
+<p align="center">
+  <img src="./assets/screenshots/04-memory-project-isolation.png" alt="项目级记忆作用域筛选与事实卡片" width="49%" />
+  <img src="./assets/screenshots/05-memory-conflict-resolution.png" alt="记忆冲突裁决卡片" width="49%" />
+  <br />
+  <sub>▲ 左：顶部作用域胶囊支持按「全部范围 / 全局记忆 / 各项目文件夹」筛选事实、历史摘要与文件引用 · 右：冲突提案与已锁定现有记录并排对比，支持「采纳新值 / 保留旧值 / 二者并存」</sub>
+</p>
+
+---
+
+### 4. 结构化行为审计与长任务恢复
+
+所有执行步骤由 `RunEventRecorder` 统一采集并写入 `lucid_audit_events`，覆盖 `memory_recall`、`tool_routed`、`context_compressed`、`llm_input`、`tool_call`、`tool_result`、`dag_plan_created`、`dag_node_started/completed`、`approval_required/resolved` 等强类型事件。
+
+- 单条消息上方展示紧凑摘要条（总步数、耗时、召回条数、工具次数、协作节点数、证据数），右侧审计台提供时间轴筛选、耗时分布、记忆溯源引用、Artifact 行号/Markdown 预览与脱敏 JSON 导出；
+- `RunManager` 独立托管后台协程与运行快照，用户刷新页面、切换会话或并发发起多个长任务互不干扰；后端意外重启后，滞留的 `running` 记录自动标记为可恢复状态，支持从最后完成的 DAG 节点续跑。
+
+---
+
+## 执行与可靠性边界
+
+项目在应用层落实了 6 道安全防线，同时明确记录当前实现的工程边界（不将其夸大为操作系统级隔离）：
+
+**已落地的 6 道应用层安全防线**
+1. **HTTP / WebSocket 边界**：校验 `Host`（防 DNS Rebinding）、`Origin`（防跨站 CSWSH）与可选 `LUCID_API_TOKEN` Bearer 鉴权；
+2. **MCP 启动与环境变量隔离**：阻断 `cmd.exe` / `powershell` / `bash` / `mshta` / `rundll32` 等 Shell 直启与非法协议；禁止 `${LUCID_LLM_API_KEY}` / `${LUCID_DATABASE_URL}` 等宿主凭据插值，子进程仅继承白名单安全环境变量；
+3. **Web MCP SSRF 防护**：拦截回环地址（`127.0.0.1` / `localhost` / `[::1]`）、RFC1918 内网段、云元数据地址（`169.254.169.254`）、内嵌凭据 URL 与 `file://`；
+4. **工作区与代码 MCP 路径防越界**：基于 `Path.resolve().relative_to(root)` 拒绝 `../` 目录穿越、同前缀兄弟目录绕过（如 `repo_evil`）、`.env` 读取与 CLI `-flag` / `.cmd` 元字符注入；
+5. **凭据防落库与审计脱敏**：L2/L3 记忆写入路径硬拒绝 API Key、私钥块、Bearer Token 与带密码 DSN；审计事件入库与导出前递归掩码脱敏；
+6. **审批并发防重放**：通过数据库 `claim_pending` 原子抢占防止高危审批并发重放（实测 5 并发双击严格仅执行 1 次）。
+
+**当前已知边界与取舍**
+- **非 OS 级容器沙盒**：路径校验、环境变量清洗与命令白名单用于防范误操作与常见注入，但本地 MCP 子进程仍运行在当前宿主用户权限下，不能替代容器、低权限账号或虚拟机隔离。
+- **外部副作用无跨系统分布式事务**：PG Checkpoint 与 `lucid_dag_runs` 保障本地状态机与节点产物可恢复，但对已发往外部服务（如真实 SMTP 发信）的网络调用不保证跨系统 Exactly-Once。
+- **L2 画像为全局共享**：`profile.md` 定位为跨对话与项目的全局最高准则，不按项目隔离；项目差异化约定需记录在 L3 精确事实中。
+- **异步协作式取消**：运行中途取消或单节点超时依赖 `asyncio` 取消与子进程回收，无法保证已卡在底层同步阻塞 I/O 中的外部请求毫秒级立刻中断。
+- **评测口径区分**：259 条离线样本使用确定性替身验证逻辑、压缩率、并发加速与安全拦截，不依赖外部模型；60 条真实模型路由指标基于 `deepseek-chat` 实测，切换其他模型提供商时准确率与耗时需按相同脚本重新测量。
+
+---
+
+## 评测与测试口径
+
+- **工程回归测试**：`pytest` 共 **62 项**测试全部通过（覆盖单 Agent/WS 流式、四层记忆与项目隔离、动态 DAG 编排、HITL 状态机与定时调度、后台长任务、安全红线、在线模型配置以及 PostgreSQL 16 真实数据库集成测试）。
+- **四维量化评测套件**：[`backend/tests/eval/`](./backend/tests/eval) 共 **319 条样本**，完整报表与逐项数据见 **[BENCHMARKS.md](./BENCHMARKS.md)**。
+
+| 评测维度 | 样本规模 | 实测结果 | 评测性质 |
+| :--- | :---: | :--- | :--- |
+| **四层记忆与冲突治理** | 118 样本 | L3 事实 & 置顶召回 **40/40 (100%)** · L4 多阶段演进 Top-1 **12/12 (100%)** · 闲聊误召回 **0/25 (0%)** · 对抗噪音拦截 **20/20** · 跨键/L2 冲突检出 **5/5** | 离线确定性 |
+| **长对话 L0→L1→L2 压缩** | 16 轮 & 24 轮 | 16 轮 `16,658 → 960 tok` (**`-94.2%`**) · 24 轮 `23,749 → 1,396 tok` (**`-94.1%`**) · 6 份 Artifact 卡片减容 **`-95.8%`** & 定位 **6/6** | 离线确定性 |
+| **动态 DAG 并发 & 断点续跑** | 35 场景 | Kahn 非法拓扑拦截 **12/12** · 10 类角色最小权限 **10/10** · 并发加速 **2.53×**（扇出）/ **2.24×**（菱形）/ **1.80×**（6 节点）· 续跑重跑 **0/3**（**8.20×**）· HITL 只读 **0 阻塞** | 离线确定性 |
+| **MCP 沙盒与安全红队** | 46 攻击向量 | **46/46 (100%) 拦截**（Shell 直启 10 · 密钥插值/Env 清洗 9 · SSRF 10 · 路径/CLI 注入 5 · 记忆凭据 6 · 边界与 5 并发双击重放 6） | 离线确定性 |
+| **高负载 ToolRouter 剪枝** | 60 样本 | `36 → 15` 工具池剪枝 **`-58.3%`** · Recall@15 **60/60 (100%)** · 延迟 `Avg 0.54ms / P95 0.59ms` | 离线确定性 |
+| **真实 LLM 端到端路由** | 60 样本 | `deepseek-chat`（6 并发）总准确率 **58/60 (96.7%)** · 闲聊零误调 **10/10** · 高危 `send_email` 零误触 **10/10** | 真实 API 实测 |
+
+**评测驱动修复的典型问题（Before → After）**
+1. **L4 多阶段演进链断链（`11/12 → 12/12`）**：修复 3 阶段演进链单跳回溯丢主题相关性问题，升级为沿 `supersedes_id` 多跳衰减继承（`0.92^hop`，上限 10 跳防环）；
+2. **工具描述诱导多余往返（`safety_draft` `4/10 → 9/10`，总准确率 `88.3% → 96.7%`）**：明确本地草稿箱无需依赖 SMTP 后，消除起草邮件前多余调用 `check_email_config` 的往返，同时保持 `send_email` `0/10` 误触；
+3. **静态校验与作用域闭环**：补齐 `input_refs` 幻觉校验、DAG 子 Agent 与断点/审批恢复全链路 `memory_scope` 透传、后台提炼联系人/项目分流及跨项目零误报体检。
+
+---
+
+## 项目结构
+
+```text
+Lucid/
+├── backend/                     # Python 3.11 后端服务、LangGraph 内核、DAG 编排与四层记忆
+│   ├── lucid/
+│   │   ├── api/                 # FastAPI REST 与 WebSocket 路由（chat / session / memory / dag / approval / mcp / llm / task）
+│   │   ├── config/              # 强类型配置、PG16 自动建库建表与安全边界校验
+│   │   ├── core/                # LangGraph 主脑、ToolRouter、Dynamic DAG、SubagentRunner、ApprovalGuard、工作区工具、LLM 工厂
+│   │   ├── mcp/                 # 原生 MCP 管理器、6 层沙盒校验、熔断器与热重载
+│   │   ├── memory/              # L1-L4 记忆存储、混合召回、后台提炼、冲突治理、体检与 Artifact 归档
+│   │   ├── observability/       # 事件总线、PG 审计表与递归脱敏
+│   │   ├── scheduler/           # 5 段 Cron 异步心跳调度器与 winotify 通知
+│   │   ├── service/             # ChatService / RunManager / ApprovalService / MemoryService / LLMConfigService / SessionStore
+│   │   └── skills/              # 渐进式 Skill 注册中心与在线编辑
+│   ├── mcp_servers/             # 内置本地 MCP 服务（Web 搜索 / 邮件草稿 / 代码审查沙盒）
+│   └── tests/                   # 62 项单元与 PG16 集成测试 + eval/（319 样本四维量化评测套件）
+├── frontend/                    # React 19 + Vite + TypeScript Web 控制台
+├── desktop/                     # Tauri 2 (Rust) Windows 桌面客户端封装
+├── assets/                      # Logo、系统架构图（SVG/PNG）与实机截图
+└── BENCHMARKS.md                # 319 样本量化评测完整报表
+```
+
+---
+
+## 快速开始
+
+### 1. 后端服务、测试与评测
+
+需要 **Python 3.11+**、**PostgreSQL 16**（首次启动自动建库建表并尝试启用 `pg_trgm` / `pgvector`）以及 OpenAI 兼容模型 API Key（也可启动后在前端「模型设置」页在线配置与热切换）。
 
 ```powershell
 cd backend
-# 1. 复制 .env.example 为 .env，填入 PostgreSQL 连接串与模型 API Key
-# 2. 运行全部单元测试与 PostgreSQL 16 集成测试（57 项）
+
+# 1. 复制环境变量模板并填写数据库连接串与模型配置
+copy .env.example .env
+
+# 2. 运行全部 62 项单元测试与 PostgreSQL 16 集成测试
 .\.venv\Scripts\python.exe -m pytest -v
-# 3. 一键运行统一量化评测套件（离线零费用 / --live 含真实大模型端到端基准）
+
+# 3. 运行量化评测套件（--offline 离线约 3 秒；--live 含 60 例真实大模型并发路由）
 .\.venv\Scripts\python.exe tests\eval\run_all_evals.py --offline
-.\.venv\Scripts\python.exe tests\eval\run_all_evals.py --live
-# 4. 启动本地常驻服务（首次启动自动初始化数据库、pg_trgm/pgvector 扩展、默认 MCP/Skill、核心画像与主动心跳协程）
+.\.venv\Scripts\python.exe tests\eval\run_all_evals.py --live --concurrency 6
+
+# 4. 启动本地后端服务（默认监听 http://127.0.0.1:8765）
 .\.venv\Scripts\python.exe -m lucid.main
 ```
 
-启动后可访问 Swagger 文档 `http://127.0.0.1:8765/docs`，当前已开放核心接口：
-- `GET /api/health` — 健康检查与 PG 实时连通状态
-- `POST / GET / DELETE /api/sessions`（支持 `session_type=chat|task` 分区）& `GET /api/sessions/{session_id}/messages` — 多会话管理与独立全量历史消息
-- `POST /api/sessions/{session_id}/chat` & `WS /api/ws/{session_id}` — 同步/流式对话（支持 `execution_mode=auto|direct|dag`）
-- `GET /api/dags` & `GET /api/dags/{dag_run_id}` & `POST /api/dags/plan-preview` — 动态 DAG 执行轨迹回放与 Planner 预览
-- `GET /api/runs` & `GET /api/runs/{run_id}` & `POST /api/runs/{run_id}/steer|cancel|resume` — 后台长任务状态快照、运行中插话纠偏、安全停止与断点续跑
-- `GET /api/approvals` & `GET /api/approvals/{approval_id}` & `POST /api/approvals/{approval_id}/resolve` — 全局 HITL 审批收件箱与三态裁决（含 `edit_and_approve`）
-- `GET / POST / PATCH / DELETE /api/tasks` & `POST /api/tasks/{task_id}/trigger` & `POST /api/tasks/tick` — 主动定时任务（`once/interval/cron` + `misfire_policy`）管理与调试触发
-- `GET /api/sessions/{session_id}/events` & `GET /api/runs/{run_id}/events` — 全链路透明审计回放
-- `GET / POST / PATCH / DELETE /api/mcp/servers` & `POST /api/mcp/reload` — MCP 声明式热管理与状态监控
-- `GET / PATCH /api/skills` & `POST /api/skills/reload` — 渐进式 Skill（`SKILL.md`）查看、在线编辑与热扫描
-- `GET / PUT /api/memories/profile` — 核心常驻画像（`profile.md`）查看与在线编辑
-- `GET / POST / PATCH / DELETE /api/memories/facts` — L3 精确事实增删改与防覆写锁定
-- `GET /api/memories/conflicts` & `POST /api/memories/conflicts/{fact_id}/resolve` — 记忆冲突提案审核与三选一裁决
-- `GET / POST / PATCH / DELETE /api/memories/episodes` & `GET /api/memories/search` — L4 情景记忆管理与混合检索调试
-- `GET /api/memories/artifacts` & `GET /api/memories/artifacts/{artifact_id}` & `POST /api/memories/artifacts/{artifact_id}/pin` — 大输出引用透明查阅与置顶保护
-- `GET /api/memories/revisions` & `GET /api/memories/stats` & `GET /api/memories/audit` & `POST /api/memories/consolidate/{session_id}` — 修订审计、记忆统计、一键记忆体检与手动提炼
-- `GET /api/metrics/tools` — 基于 PG 审计表的工具调用次数、成功率与平均耗时实时报表
-
-## 前端 Web 控制台快速启动（Phase 5）
+### 2. Web 控制台（开发联调）
 
 ```powershell
-# 终端 1：启动后端服务（监听 http://127.0.0.1:8765）
-cd backend
-.\.venv\Scripts\python.exe -m lucid.main
-
-# 终端 2：启动本地 Web 控制台（监听 http://127.0.0.1:5173，自动代理 /api 与 WebSocket 至 8765）
 cd frontend
 npm install
 npm run dev
 ```
 
-浏览器打开 `http://127.0.0.1:5173/` 即可体验：
-- **Codex 黑白极简质感（默认瓷白宣纸浅色 + 一键曜石纯黑深色）**：高反差墨黑/月白液态玻璃交互，保留细腻毛玻璃质感与液态水银思考光球、银霜扫光、呼吸流光边框与黑白流光 DAG 动效；
-- **「透明审计 · Lucid Trace」核心体验**：顶栏常驻「透明审计」计数胶囊；每条 AI 回复上方内联展示单行透明审计摘要（步数/耗时/工具/记忆/协作/拦截），点击原地展开明细，点击「完整审计 ›」滑出右侧透明审计台（含 4 宫格指标卡、分类快筛与脱敏审计 JSON 导出）；
-- **全链路文件上传**：支持点击回形针、全窗口拖拽与 `Ctrl+V` 粘贴上传代码/文档/日志/图片，文本自动归档为可审计证据，点击附件药丸即可侧滑查阅原文；
-- **对话直控一切 + 悬浮「管家设置」弹窗**：内部自动决策编排，自然语言直接安排定时提醒与记忆更新，敏感操作内嵌表单式确认卡片，低频管理统一收纳于左下角「管家设置」弹窗。
+访问 `http://127.0.0.1:5173/`（Vite 开发服务器已代理 `/api` 与 WebSocket 至 `127.0.0.1:8765`）。
+
+### 3. Tauri 2 桌面客户端（Windows）
+
+需要 **Node.js 20+**、**Rust 工具链**（`stable-x86_64-pc-windows-msvc`）、Visual Studio Build Tools 2022（C++ 桌面生成工具）与 WebView2 Runtime。
+
+```powershell
+cd desktop
+npm install
+
+# 开发联调
+npm run dev
+
+# 正式构建独立 exe 与 Windows NSIS 安装包
+npm run build
+```
+
+构建产物位于 `desktop/src-tauri/target/release/lucid-desktop.exe` 与 `desktop/src-tauri/target/release/bundle/nsis/Lucid_0.1.0_x64-setup.exe`。
