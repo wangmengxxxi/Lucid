@@ -33,21 +33,30 @@
 - [x] Phase 4B：HITL 风险审批门控（PG 显式状态机 + `approve / edit_and_approve / reject` + Schema 二次校验 + 记忆冲突警示 + DAG 节点级恢复）+ 主动心跳定时调度器（零依赖 5 段 Cron + `misfire_policy` + 任务专属会话与独立执行链路）+ Windows 原生桌面通知（`winotify`）
 - [x] Phase 5：本地 Web 控制台（Codex 黑白极简对话工作台 + 高质感瓷白/曜石黑液态玻璃 + 蔚来 NOMI 动态眨眼头像 + 透明审计条与 Lucid Trace 审计台 + 全链路文件上传 + 热插拔添加/JSON导入 MCP + 悬浮「管家设置」弹窗）
 - [x] Phase 5B：后台长任务引擎（PG `lucid_runs` 持久化 + `RunManager` 解耦后台执行与 WebSocket + 刷新/切会话无缝重连 + 多会话并发后台执行 + 运行中「追加引导」与安全取消 + 重启自愈与 DAG 节点级断点续跑 + 长任务完成桌面弹窗）
+- [x] Phase 5C：安全加固 + 记忆冲突深度治理 + 量化评测基准（Host/Origin/Bearer Token 边界 + MCP 环境变量/Shell/SSRF 隔离 + 跨键/跨 L2 画像冲突检测与一键记忆体检 + 四大维度可复现量化 Eval 套件与基准报表）
 - [ ] Phase 6：Tauri 2（Rust）桌面客户端封装（原生文件夹挂载安全读写 + 系统托盘常驻 + 全局快捷键 + 后端托管）
 
-## 后端快速启动（Phase 4 完整闭环）
+## 量化评测基准摘要（详见 [BENCHMARKS.md](./BENCHMARKS.md)）
+
+| 核心维度 | 实测量化指标 |
+| :--- | :--- |
+| **四层记忆与冲突治理** | L3 精确事实 & 置顶常驻规则召回 **100% (10/10)** · L4 演进链 Top-1 **100% (4/4)** · 闲聊误召回 **0.0% (0/10)** · 噪音拦截 4/4 & 跨键/L2 冲突检出 2/2 |
+| **16 轮对话 L0→L1→L2 压缩** | 工作上下文 Token 从 `14,710` 逐级降至 L0 `4,428 (-69.9%)` → L0+L1 `1,980 (-86.5%)` → 全管线 `820`（**总计节省 94.4%**），前端历史 100% 完整 |
+| **Artifact 大信息归档** | 80,365 字原始大输出归档为 3,889 字引用卡片（**减容 95.2%**），深处缺陷行精准定位 **100% (3/3)** |
+| **动态 DAG 并发 & 断点续跑** | Kahn 非法拓扑拦截 **7/7** · 最小权限零越权 **5/5** · 3 路扇出 **2.57×** / 5 节点菱形 **2.16×** 并发加速 · 崩溃续跑已完成节点重跑 **0/3**（**9.62×** 恢复提速） |
+| **高负载工具路由 & 真模型决策** | 31→15 工具池剪枝 **-51.6%** 下 Recall@15 **100% (20/20)**（均值 `0.392ms`）；`deepseek-chat` 20 用例首轮准确率 **95.0% (19/20)**，闲聊零误调 **4/4**，高危 `send_email` 零误触 **2/2**（P50 `827ms`） |
+
+## 后端快速启动（完整闭环）
 
 ```powershell
 cd backend
 # 1. 复制 .env.example 为 .env，填入 PostgreSQL 连接串与模型 API Key
-# 2. 运行全部单元测试与 PostgreSQL 16 集成测试（39 项）
+# 2. 运行全部单元测试与 PostgreSQL 16 集成测试（57 项）
 .\.venv\Scripts\python.exe -m pytest -v
-# 3. 运行 Phase 3 记忆质量评测 & Phase 4A 动态 DAG 编排评测
-.\.venv\Scripts\python.exe tests\eval\eval_memory_quality.py
-.\.venv\Scripts\python.exe tests\eval\eval_dag_orchestration.py
-# 4. 运行多 MCP + 多 Skill 路由准确率评测（直连配置的模型）
-.\.venv\Scripts\python.exe tests\eval\eval_tool_routing.py
-# 5. 启动本地常驻服务（首次启动自动初始化数据库、pg_trgm/pgvector 扩展、默认 MCP/Skill、核心画像与主动心跳协程）
+# 3. 一键运行统一量化评测套件（离线零费用 / --live 含真实大模型端到端基准）
+.\.venv\Scripts\python.exe tests\eval\run_all_evals.py --offline
+.\.venv\Scripts\python.exe tests\eval\run_all_evals.py --live
+# 4. 启动本地常驻服务（首次启动自动初始化数据库、pg_trgm/pgvector 扩展、默认 MCP/Skill、核心画像与主动心跳协程）
 .\.venv\Scripts\python.exe -m lucid.main
 ```
 
@@ -67,7 +76,7 @@ cd backend
 - `GET /api/memories/conflicts` & `POST /api/memories/conflicts/{fact_id}/resolve` — 记忆冲突提案审核与三选一裁决
 - `GET / POST / PATCH / DELETE /api/memories/episodes` & `GET /api/memories/search` — L4 情景记忆管理与混合检索调试
 - `GET /api/memories/artifacts` & `GET /api/memories/artifacts/{artifact_id}` & `POST /api/memories/artifacts/{artifact_id}/pin` — 大输出引用透明查阅与置顶保护
-- `GET /api/memories/revisions` & `GET /api/memories/stats` & `POST /api/memories/consolidate/{session_id}` — 修订审计、记忆统计与手动提炼
+- `GET /api/memories/revisions` & `GET /api/memories/stats` & `GET /api/memories/audit` & `POST /api/memories/consolidate/{session_id}` — 修订审计、记忆统计、一键记忆体检与手动提炼
 - `GET /api/metrics/tools` — 基于 PG 审计表的工具调用次数、成功率与平均耗时实时报表
 
 ## 前端 Web 控制台快速启动（Phase 5）
