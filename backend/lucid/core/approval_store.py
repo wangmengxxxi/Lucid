@@ -25,6 +25,8 @@ class ApprovalStore(Protocol):
         limit: int = 100,
     ) -> list[ApprovalItem]: ...
 
+    async def claim_pending(self, approval_id: str) -> Optional[ApprovalItem]: ...
+
     async def update_resolution(
         self,
         approval_id: str,
@@ -141,6 +143,22 @@ class PostgresApprovalStore:
             rows = await cur.fetchall()
         return [self._row_to_item(r) for r in rows]
 
+    async def claim_pending(self, approval_id: str) -> Optional[ApprovalItem]:
+        """H5: 原子抢占一条处于 pending 且未在执行中的审批单，防止并发双花重复触发外部副作用。"""
+        await self.expire_overdue()
+        sql = """
+            UPDATE lucid_approvals
+            SET execution_status = 'running'
+            WHERE approval_id = %s
+              AND status = 'pending'
+              AND (execution_status IS NULL OR execution_status <> 'running')
+            RETURNING *
+        """
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, (approval_id,))
+            row = await cur.fetchone()
+        return self._row_to_item(row) if row else None
+
     async def update_resolution(
         self,
         approval_id: str,
@@ -161,7 +179,7 @@ class PostgresApprovalStore:
                 execution_status = %s,
                 execution_result = %s,
                 resolved_at = %s
-            WHERE approval_id = %s
+            WHERE approval_id = %s AND status = 'pending'
             RETURNING *
         """
         async with self._pool.connection() as conn:
@@ -262,6 +280,15 @@ class InMemoryApprovalStore:
         out.sort(key=lambda x: x.created_at, reverse=True)
         return out[: max(1, min(limit, 500))]
 
+    async def claim_pending(self, approval_id: str) -> Optional[ApprovalItem]:
+        await self.expire_overdue()
+        item = self._items.get(approval_id)
+        if item is None or item.status != ApprovalStatus.PENDING or item.execution_status == "running":
+            return None
+        claimed = item.model_copy(update={"execution_status": "running"})
+        self._items[approval_id] = claimed
+        return claimed.model_copy(deep=True)
+
     async def update_resolution(
         self,
         approval_id: str,
@@ -274,7 +301,7 @@ class InMemoryApprovalStore:
         resolved_at: Optional[datetime] = None,
     ) -> Optional[ApprovalItem]:
         item = self._items.get(approval_id)
-        if item is None:
+        if item is None or item.status != ApprovalStatus.PENDING:
             return None
         now = resolved_at or datetime.now(timezone.utc)
         updated = item.model_copy(

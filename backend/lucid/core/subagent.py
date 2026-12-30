@@ -317,8 +317,18 @@ class SubagentRunner:
                 desc = descriptor_map.get(t_name)
                 tools_used.append(t_name)
 
-                # Phase 4B: DAG 子节点命中副作用工具时走统一 HITL 门控，挂起当前节点不阻塞无依赖兄弟分支
+                # Phase 4B + F5: DAG 子节点命中副作用工具时走统一 HITL 门控；同一步若已有待审挂起则延后后续副作用，防止产生孤儿审批单
                 if desc is not None and self._approval_guard is not None:
+                    need_confirm, _ = self._approval_guard.requires_approval(desc)
+                    if need_confirm and pending_approvals_in_node:
+                        return ToolMessage(
+                            content=(
+                                f"[已延后高风险调用] 节点 `{node.node_id}` 已因 `{pending_approvals_in_node[0].tool_name}` "
+                                f"进入人工审批等待，待前项审批恢复后再评估 `{t_name}`。"
+                            ),
+                            name=t_name,
+                            tool_call_id=tc_id,
+                        )
                     approval = await self._approval_guard.intercept_if_needed(
                         desc=desc,
                         tool_args=t_args if isinstance(t_args, dict) else {},
@@ -415,7 +425,24 @@ class SubagentRunner:
                 )
 
             if len(tool_calls) > 1:
-                tool_msgs = list(await asyncio.gather(*(_run_tool(tc) for tc in tool_calls)))
+                # F5: 若同一步包含多个需审批副作用调用，先顺序拦截首个副作用，其余只读调用保持并发，避免并发竞态产生重复孤儿审批单
+                approval_calls: list[dict[str, Any]] = []
+                readonly_calls: list[dict[str, Any]] = []
+                for tc in tool_calls:
+                    t_desc = descriptor_map.get(str(tc.get("name", "")))
+                    if (
+                        t_desc is not None
+                        and self._approval_guard is not None
+                        and self._approval_guard.requires_approval(t_desc)[0]
+                    ):
+                        approval_calls.append(tc)
+                    else:
+                        readonly_calls.append(tc)
+                tool_msgs: list[ToolMessage] = []
+                if readonly_calls:
+                    tool_msgs.extend(await asyncio.gather(*(_run_tool(tc) for tc in readonly_calls)))
+                for tc in approval_calls:
+                    tool_msgs.append(await _run_tool(tc))
             else:
                 tool_msgs = [await _run_tool(tool_calls[0])]
             messages.extend(tool_msgs)

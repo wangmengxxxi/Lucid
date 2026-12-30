@@ -3,7 +3,7 @@
 import re
 from typing import Annotated, Any, Sequence, TypedDict
 
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph.message import add_messages
 
 _ARTIFACT_REF_RE = re.compile(r"artifact_id=(art_[a-zA-Z0-9_]+)")
@@ -34,6 +34,62 @@ def estimate_messages_tokens(messages: Sequence[BaseMessage]) -> int:
         content = msg.content if isinstance(msg.content, str) else str(msg.content)
         total += estimate_text_tokens(content) + 6
     return total
+
+
+def sanitize_dangling_tool_calls(
+    messages: Sequence[BaseMessage],
+    *,
+    cancel_reason: str = "[该工具调用因前一次任务被手动停止、超时或服务重启而未完成]",
+) -> tuple[list[BaseMessage], list[ToolMessage]]:
+    """检测并补齐悬空 AIMessage(tool_calls) 缺失的 ToolMessage，防止取消/崩溃后 Checkpoint 导致 LLM 接口持续 400。
+
+    返回 (修复后的完整消息列表, 本次新合成的补齐 ToolMessage 列表)。
+    """
+    sanitized: list[BaseMessage] = []
+    synthesized: list[ToolMessage] = []
+    i = 0
+    total = len(messages)
+
+    while i < total:
+        msg = messages[i]
+        sanitized.append(msg)
+        if isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None):
+            expected_calls: list[tuple[str, str]] = []
+            for tc in msg.tool_calls:
+                if isinstance(tc, dict):
+                    tc_id = str(tc.get("id") or "")
+                    tc_name = str(tc.get("name") or "tool")
+                else:
+                    tc_id = str(getattr(tc, "id", "") or "")
+                    tc_name = str(getattr(tc, "name", "tool") or "tool")
+                if tc_id:
+                    expected_calls.append((tc_id, tc_name))
+
+            answered_ids: set[str] = set()
+            j = i + 1
+            while j < total and isinstance(messages[j], ToolMessage):
+                tm = messages[j]
+                sanitized.append(tm)
+                if getattr(tm, "tool_call_id", None):
+                    answered_ids.add(str(tm.tool_call_id))
+                j += 1
+
+            for tc_id, tc_name in expected_calls:
+                if tc_id not in answered_ids:
+                    patch_msg = ToolMessage(
+                        content=cancel_reason,
+                        name=tc_name,
+                        tool_call_id=tc_id,
+                        additional_kwargs={"interrupted_patch": True},
+                    )
+                    sanitized.append(patch_msg)
+                    synthesized.append(patch_msg)
+
+            i = j
+            continue
+        i += 1
+
+    return sanitized, synthesized
 
 
 def split_into_turns(messages: Sequence[BaseMessage]) -> list[list[BaseMessage]]:

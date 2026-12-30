@@ -1,6 +1,7 @@
 """动态 DAG 事件驱动并发调度引擎（支持条件跳过、自动重试、降级、有界局部 Replan 与主管家自升维工具）。"""
 
 import asyncio
+from contextlib import suppress
 from datetime import datetime, timezone
 import logging
 import re
@@ -141,6 +142,7 @@ class DAGOrchestrator:
         recalled_memory: str = "",
         memory_scope: Optional[str] = None,
         predefined_plan: Optional[TaskPlan] = None,
+        steer_notes: Optional[list[str]] = None,
     ) -> DAGRunRecord:
         """端到端规划（或执行预定义计划）并并发推进整个 DAG，实时落盘轨迹与发射透明事件。"""
         t_start = time.perf_counter()
@@ -213,13 +215,68 @@ class DAGOrchestrator:
                 },
             )
 
-        # 事件驱动并发拓扑调度循环（与 resume_after_approval 复用同一调度核心）
+        # 事件驱动并发拓扑调度循环（与 resume_after_approval / resume_interrupted_dag 复用同一调度核心）
         await self._drive_execution(
             record=record,
             recorder=recorder,
             recalled_memory=recalled_memory,
             memory_scope=memory_scope,
             t_start=t_start,
+            steer_notes=steer_notes,
+        )
+        return record
+
+    async def resume_interrupted_dag(
+        self,
+        *,
+        dag_run_id: str,
+        recorder: Optional[RunEventRecorder] = None,
+        steer_notes: Optional[list[str]] = None,
+    ) -> Optional[DAGRunRecord]:
+        """从中断/失败的持久化 DAG 快照断点续跑：保留所有已完成节点的黑板与产物，仅重跑未完成分支。"""
+        record = await self._store.get(dag_run_id)
+        if record is None:
+            return None
+
+        reused_nodes: list[str] = []
+        reset_nodes: list[str] = []
+        for nid, nrec in record.nodes.items():
+            if nrec.status in (NodeStatus.SUCCEEDED, NodeStatus.SKIPPED, NodeStatus.WAITING_APPROVAL):
+                reused_nodes.append(nid)
+            else:
+                # 将中断时卡在 running/ready/failed 的节点重置为 pending 以重新调度
+                nrec.status = NodeStatus.PENDING
+                nrec.error = None
+                nrec.completed_at = None
+                reset_nodes.append(nid)
+
+        record.status = DAGRunStatus.RUNNING
+        await self._store.save(record)
+
+        if recorder is not None:
+            await recorder.emit(
+                event_type=EventType.SYSTEM_ACTION,
+                summary=(
+                    f"从断点续跑动态 DAG `{dag_run_id}`：复用 {len(reused_nodes)} 个已完成节点，"
+                    f"继续执行 {len(reset_nodes)} 个待完成节点"
+                ),
+                payload={
+                    "action": "dag_resume_checkpoint",
+                    "dag_run_id": dag_run_id,
+                    "reused_nodes": reused_nodes,
+                    "reset_nodes": reset_nodes,
+                },
+            )
+
+        t_start = time.perf_counter()
+        await self._drive_execution(
+            record=record,
+            recorder=recorder,
+            recalled_memory="",
+            memory_scope=None,
+            t_start=t_start,
+            base_duration_ms=record.duration_ms or 0,
+            steer_notes=steer_notes,
         )
         return record
 
@@ -306,6 +363,7 @@ class DAGOrchestrator:
         memory_scope: Optional[str],
         t_start: float,
         base_duration_ms: int = 0,
+        steer_notes: Optional[list[str]] = None,
     ) -> None:
         dag_run_id = record.dag_run_id
         session_id = record.session_id
@@ -339,6 +397,13 @@ class DAGOrchestrator:
                 upstream_payload = {
                     uid: record.blackboard[uid] for uid in ref_ids if uid in record.blackboard
                 }
+                effective_memory = recalled_memory
+                if steer_notes:
+                    steer_block = "\n".join(f"- {note}" for note in steer_notes if note.strip())
+                    if steer_block:
+                        effective_memory = (
+                            f"{effective_memory}\n\n【用户在任务运行中途追加的补充/纠偏指令（务必优先遵守）】\n{steer_block}"
+                        ).strip()
                 task = SubagentTask(
                     dag_run_id=dag_run_id,
                     parent_run_id=run_id,
@@ -346,7 +411,7 @@ class DAGOrchestrator:
                     node=node,
                     overall_goal=goal,
                     upstream_outputs=upstream_payload,
-                    recalled_memory=recalled_memory,
+                    recalled_memory=effective_memory,
                     memory_scope=memory_scope,
                 )
                 return await self._subagent.run(task, attempt=attempt)
@@ -376,208 +441,222 @@ class DAGOrchestrator:
                     payload={"dag_run_id": dag_run_id, "node_id": nid, "status": "skipped", "reason": reason},
                 )
 
-        while True:
-            progressed = True
-            while progressed:
-                progressed = False
-                for nid, node in list(node_map.items()):
+        try:
+            while True:
+                progressed = True
+                while progressed:
+                    progressed = False
+                    for nid, node in list(node_map.items()):
+                        nrec = record.nodes[nid]
+                        if nrec.status not in (NodeStatus.PENDING, NodeStatus.READY):
+                            continue
+
+                        if abort_remaining:
+                            await _mark_skipped(nid, "因前序关键节点 fail_fast 中止而跳过")
+                            progressed = True
+                            continue
+
+                        dep_statuses = [record.nodes[d].status for d in node.depends_on if d in record.nodes]
+                        if any(
+                            st in (NodeStatus.PENDING, NodeStatus.READY, NodeStatus.RUNNING, NodeStatus.WAITING_APPROVAL)
+                            for st in dep_statuses
+                        ):
+                            continue
+
+                        hard_failed_deps = [
+                            d
+                            for d in node.depends_on
+                            if d in record.nodes
+                            and record.nodes[d].status == NodeStatus.FAILED
+                            and node_map[d].on_failure != FailurePolicy.SKIP_DEGRADE
+                        ]
+                        if hard_failed_deps:
+                            await _mark_skipped(nid, f"上游关键依赖失败：{', '.join(hard_failed_deps)}")
+                            progressed = True
+                            continue
+
+                        if node.skip_if_upstream_flag and evaluate_skip_condition(
+                            node.skip_if_upstream_flag, record.blackboard
+                        ):
+                            await _mark_skipped(nid, f"命中条件跳过表达式 `{node.skip_if_upstream_flag}`")
+                            progressed = True
+                            continue
+
+                        attempts_by_node[nid] = attempts_by_node.get(nid, 0) + 1
+                        attempt = attempts_by_node[nid]
+                        nrec.status = NodeStatus.RUNNING
+                        nrec.attempts = attempt
+                        nrec.started_at = datetime.now(timezone.utc)
+                        await self._store.save(record)
+
+                        if recorder is not None:
+                            await recorder.emit(
+                                event_type=EventType.DAG_NODE_STARTED,
+                                node_id=nid,
+                                summary=f"启动子节点 `{nid}`（{node.title}，第 {attempt} 次尝试）",
+                                payload={
+                                    "dag_run_id": dag_run_id,
+                                    "node_id": nid,
+                                    "title": node.title,
+                                    "skills": node.skills,
+                                    "tool_scopes": node.tool_scopes,
+                                    "attempt": attempt,
+                                },
+                            )
+
+                        t = asyncio.create_task(_run_with_sem(node, attempt))
+                        running_tasks[t] = nid
+                        progressed = True
+
+                if not running_tasks:
+                    break
+
+                done, _ = await asyncio.wait(set(running_tasks.keys()), return_when=asyncio.FIRST_COMPLETED)
+                for finished_task in done:
+                    nid = running_tasks.pop(finished_task)
+                    node = node_map[nid]
+                    try:
+                        res = finished_task.result()
+                    except Exception as exc:
+                        res = SubagentResult(
+                            node_id=nid,
+                            status=NodeStatus.FAILED,
+                            error=f"{type(exc).__name__}: {exc}",
+                            attempts=attempts_by_node.get(nid, 1),
+                        )
+
+                    if (
+                        res.status == NodeStatus.FAILED
+                        and node.on_failure in (FailurePolicy.RETRY, FailurePolicy.REPLAN)
+                        and attempts_by_node.get(nid, 1) <= node.max_retries
+                    ):
+                        record.nodes[nid].status = NodeStatus.READY
+                        record.nodes[nid].error = res.error
+                        await self._store.save(record)
+                        continue
+
+                    now = datetime.now(timezone.utc)
                     nrec = record.nodes[nid]
-                    if nrec.status not in (NodeStatus.PENDING, NodeStatus.READY):
-                        continue
+                    nrec.status = res.status
+                    nrec.summary = res.summary
+                    nrec.artifact_id = res.artifact_id
+                    nrec.flags = dict(res.flags)
+                    nrec.error = res.error
+                    nrec.pending_approval_id = res.pending_approval_id
+                    nrec.allowed_tools = list(res.allowed_tools)
+                    nrec.tools_used = list(res.tools_used)
+                    nrec.duration_ms = res.duration_ms
+                    if res.status != NodeStatus.WAITING_APPROVAL:
+                        nrec.completed_at = now
 
-                    if abort_remaining:
-                        await _mark_skipped(nid, "因前序关键节点 fail_fast 中止而跳过")
-                        progressed = True
-                        continue
-
-                    dep_statuses = [record.nodes[d].status for d in node.depends_on if d in record.nodes]
-                    if any(
-                        st in (NodeStatus.PENDING, NodeStatus.READY, NodeStatus.RUNNING, NodeStatus.WAITING_APPROVAL)
-                        for st in dep_statuses
-                    ):
-                        continue
-
-                    hard_failed_deps = [
-                        d
-                        for d in node.depends_on
-                        if d in record.nodes
-                        and record.nodes[d].status == NodeStatus.FAILED
-                        and node_map[d].on_failure != FailurePolicy.SKIP_DEGRADE
-                    ]
-                    if hard_failed_deps:
-                        await _mark_skipped(nid, f"上游关键依赖失败：{', '.join(hard_failed_deps)}")
-                        progressed = True
-                        continue
-
-                    if node.skip_if_upstream_flag and evaluate_skip_condition(
-                        node.skip_if_upstream_flag, record.blackboard
-                    ):
-                        await _mark_skipped(nid, f"命中条件跳过表达式 `{node.skip_if_upstream_flag}`")
-                        progressed = True
-                        continue
-
-                    attempts_by_node[nid] = attempts_by_node.get(nid, 0) + 1
-                    attempt = attempts_by_node[nid]
-                    nrec.status = NodeStatus.RUNNING
-                    nrec.attempts = attempt
-                    nrec.started_at = datetime.now(timezone.utc)
+                    completed_results[nid] = res
+                    record.blackboard[nid] = {
+                        "status": res.status.value,
+                        "summary": res.summary or (res.error or ""),
+                        "output": res.output,
+                        "artifact_id": res.artifact_id,
+                        "flags": dict(res.flags),
+                        "pending_approval_id": res.pending_approval_id,
+                        "error": res.error,
+                    }
                     await self._store.save(record)
 
                     if recorder is not None:
+                        status_label = {
+                            NodeStatus.SUCCEEDED: "执行成功",
+                            NodeStatus.WAITING_APPROVAL: "暂停等待人工审批",
+                            NodeStatus.SKIPPED: "已跳过",
+                        }.get(res.status, "执行失败")
                         await recorder.emit(
-                            event_type=EventType.DAG_NODE_STARTED,
+                            event_type=EventType.DAG_NODE_COMPLETED,
                             node_id=nid,
-                            summary=f"启动子节点 `{nid}`（{node.title}，第 {attempt} 次尝试）",
+                            summary=f"子节点 `{nid}` {status_label}（{res.duration_ms}ms）",
+                            duration_ms=res.duration_ms,
                             payload={
                                 "dag_run_id": dag_run_id,
                                 "node_id": nid,
-                                "title": node.title,
-                                "skills": node.skills,
-                                "tool_scopes": node.tool_scopes,
-                                "attempt": attempt,
+                                "status": res.status.value,
+                                "summary": res.summary,
+                                "artifact_id": res.artifact_id,
+                                "pending_approval_id": res.pending_approval_id,
+                                "flags": res.flags,
+                                "skills_loaded": res.skills_loaded,
+                                "allowed_tools": res.allowed_tools,
+                                "tools_used": res.tools_used,
+                                "error": res.error,
                             },
                         )
 
-                    t = asyncio.create_task(_run_with_sem(node, attempt))
-                    running_tasks[t] = nid
-                    progressed = True
-
-            if not running_tasks:
-                break
-
-            done, _ = await asyncio.wait(set(running_tasks.keys()), return_when=asyncio.FIRST_COMPLETED)
-            for finished_task in done:
-                nid = running_tasks.pop(finished_task)
-                node = node_map[nid]
-                try:
-                    res = finished_task.result()
-                except Exception as exc:
-                    res = SubagentResult(
-                        node_id=nid,
-                        status=NodeStatus.FAILED,
-                        error=f"{type(exc).__name__}: {exc}",
-                        attempts=attempts_by_node.get(nid, 1),
-                    )
-
-                if (
-                    res.status == NodeStatus.FAILED
-                    and node.on_failure in (FailurePolicy.RETRY, FailurePolicy.REPLAN)
-                    and attempts_by_node.get(nid, 1) <= node.max_retries
-                ):
-                    record.nodes[nid].status = NodeStatus.READY
-                    record.nodes[nid].error = res.error
-                    await self._store.save(record)
-                    continue
-
-                now = datetime.now(timezone.utc)
-                nrec = record.nodes[nid]
-                nrec.status = res.status
-                nrec.summary = res.summary
-                nrec.artifact_id = res.artifact_id
-                nrec.flags = dict(res.flags)
-                nrec.error = res.error
-                nrec.pending_approval_id = res.pending_approval_id
-                nrec.allowed_tools = list(res.allowed_tools)
-                nrec.tools_used = list(res.tools_used)
-                nrec.duration_ms = res.duration_ms
-                if res.status != NodeStatus.WAITING_APPROVAL:
-                    nrec.completed_at = now
-
-                completed_results[nid] = res
-                record.blackboard[nid] = {
-                    "status": res.status.value,
-                    "summary": res.summary or (res.error or ""),
-                    "output": res.output,
-                    "artifact_id": res.artifact_id,
-                    "flags": dict(res.flags),
-                    "pending_approval_id": res.pending_approval_id,
-                    "error": res.error,
-                }
+                    if res.status == NodeStatus.FAILED:
+                        if node.on_failure == FailurePolicy.FAIL_FAST:
+                            abort_remaining = True
+                        elif node.on_failure == FailurePolicy.REPLAN and record.replan_count < self._max_replans:
+                            remaining = [
+                                node_map[rid]
+                                for rid, rrec in record.nodes.items()
+                                if rrec.status in (NodeStatus.PENDING, NodeStatus.READY)
+                            ]
+                            patch_plan = await self._planner.replan(
+                                original_plan=record.plan,
+                                completed_results={
+                                    k: v for k, v in completed_results.items() if v.status == NodeStatus.SUCCEEDED
+                                },
+                                failed_node=node,
+                                failure_error=res.error or "节点执行失败",
+                                remaining_nodes=remaining,
+                                descriptors=list(self._tools_provider()),
+                                skill_registry=self._skill_registry,
+                            )
+                            if patch_plan is not None and patch_plan.nodes:
+                                for old_rem in remaining:
+                                    await _mark_skipped(old_rem.node_id, "已由局部 Replan 替换为新分支")
+                                for new_node in patch_plan.nodes:
+                                    if new_node.node_id in record.nodes:
+                                        continue
+                                    node_map[new_node.node_id] = new_node
+                                    attempts_by_node[new_node.node_id] = 0
+                                    record.plan.nodes.append(new_node)
+                                    record.nodes[new_node.node_id] = DAGNodeRecord(
+                                        node_id=new_node.node_id,
+                                        title=new_node.title,
+                                        goal=new_node.goal,
+                                        depends_on=list(new_node.depends_on),
+                                        skills=list(new_node.skills),
+                                        tool_scopes=list(new_node.tool_scopes),
+                                        status=NodeStatus.PENDING,
+                                    )
+                                record.replan_count += 1
+                                record.plan.replan_count = record.replan_count
+                                await self._store.save(record)
+                                if recorder is not None:
+                                    await recorder.emit(
+                                        event_type=EventType.DAG_REPLANNED,
+                                        node_id=nid,
+                                        summary=(
+                                            f"触发第 {record.replan_count} 次局部 Replan："
+                                            f"新增 {len(patch_plan.nodes)} 个替代节点"
+                                        ),
+                                        payload={
+                                            "dag_run_id": dag_run_id,
+                                            "failed_node_id": nid,
+                                            "replan_count": record.replan_count,
+                                            "rationale": patch_plan.rationale,
+                                            "new_nodes": [n.node_id for n in patch_plan.nodes],
+                                        },
+                                    )
+        except asyncio.CancelledError:
+            # B2: 外层长任务被取消/超时/停机时，立即终止全部并行中的子 Agent，防止孤儿任务泄漏与继续烧 Token
+            pending_tasks = list(running_tasks.keys())
+            for task in pending_tasks:
+                if not task.done():
+                    task.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+            running_tasks.clear()
+            record.duration_ms = base_duration_ms + int((time.perf_counter() - t_start) * 1000)
+            with suppress(Exception):
                 await self._store.save(record)
-
-                if recorder is not None:
-                    status_label = {
-                        NodeStatus.SUCCEEDED: "执行成功",
-                        NodeStatus.WAITING_APPROVAL: "暂停等待人工审批",
-                        NodeStatus.SKIPPED: "已跳过",
-                    }.get(res.status, "执行失败")
-                    await recorder.emit(
-                        event_type=EventType.DAG_NODE_COMPLETED,
-                        node_id=nid,
-                        summary=f"子节点 `{nid}` {status_label}（{res.duration_ms}ms）",
-                        duration_ms=res.duration_ms,
-                        payload={
-                            "dag_run_id": dag_run_id,
-                            "node_id": nid,
-                            "status": res.status.value,
-                            "summary": res.summary,
-                            "artifact_id": res.artifact_id,
-                            "pending_approval_id": res.pending_approval_id,
-                            "flags": res.flags,
-                            "skills_loaded": res.skills_loaded,
-                            "allowed_tools": res.allowed_tools,
-                            "tools_used": res.tools_used,
-                            "error": res.error,
-                        },
-                    )
-
-                if res.status == NodeStatus.FAILED:
-                    if node.on_failure == FailurePolicy.FAIL_FAST:
-                        abort_remaining = True
-                    elif node.on_failure == FailurePolicy.REPLAN and record.replan_count < self._max_replans:
-                        remaining = [
-                            node_map[rid]
-                            for rid, rrec in record.nodes.items()
-                            if rrec.status in (NodeStatus.PENDING, NodeStatus.READY)
-                        ]
-                        patch_plan = await self._planner.replan(
-                            original_plan=record.plan,
-                            completed_results={
-                                k: v for k, v in completed_results.items() if v.status == NodeStatus.SUCCEEDED
-                            },
-                            failed_node=node,
-                            failure_error=res.error or "节点执行失败",
-                            remaining_nodes=remaining,
-                            descriptors=list(self._tools_provider()),
-                            skill_registry=self._skill_registry,
-                        )
-                        if patch_plan is not None and patch_plan.nodes:
-                            for old_rem in remaining:
-                                await _mark_skipped(old_rem.node_id, "已由局部 Replan 替换为新分支")
-                            for new_node in patch_plan.nodes:
-                                if new_node.node_id in record.nodes:
-                                    continue
-                                node_map[new_node.node_id] = new_node
-                                attempts_by_node[new_node.node_id] = 0
-                                record.plan.nodes.append(new_node)
-                                record.nodes[new_node.node_id] = DAGNodeRecord(
-                                    node_id=new_node.node_id,
-                                    title=new_node.title,
-                                    goal=new_node.goal,
-                                    depends_on=list(new_node.depends_on),
-                                    skills=list(new_node.skills),
-                                    tool_scopes=list(new_node.tool_scopes),
-                                    status=NodeStatus.PENDING,
-                                )
-                            record.replan_count += 1
-                            record.plan.replan_count = record.replan_count
-                            await self._store.save(record)
-                            if recorder is not None:
-                                await recorder.emit(
-                                    event_type=EventType.DAG_REPLANNED,
-                                    node_id=nid,
-                                    summary=(
-                                        f"触发第 {record.replan_count} 次局部 Replan："
-                                        f"新增 {len(patch_plan.nodes)} 个替代节点"
-                                    ),
-                                    payload={
-                                        "dag_run_id": dag_run_id,
-                                        "failed_node_id": nid,
-                                        "replan_count": record.replan_count,
-                                        "rationale": patch_plan.rationale,
-                                        "new_nodes": [n.node_id for n in patch_plan.nodes],
-                                    },
-                                )
+            raise
 
         waiting_cnt = sum(1 for r in record.nodes.values() if r.status == NodeStatus.WAITING_APPROVAL)
         succeeded_cnt = sum(1 for r in record.nodes.values() if r.status == NodeStatus.SUCCEEDED)
@@ -647,6 +726,7 @@ def create_delegate_dag_tool(orchestrator: DAGOrchestrator) -> BaseTool:
             (turn_context or {}).get("memory_block") or configurable.get("_turn_memory_block") or ""
         )
         memory_scope = configurable.get("memory_scope")
+        steer_notes = (turn_context or {}).get("steer_notes")
 
         record = await orchestrator.plan_and_execute(
             goal=goal.strip(),
@@ -656,6 +736,7 @@ def create_delegate_dag_tool(orchestrator: DAGOrchestrator) -> BaseTool:
             context_summary=context_summary.strip(),
             recalled_memory=recalled_memory,
             memory_scope=memory_scope,
+            steer_notes=steer_notes if isinstance(steer_notes, list) else None,
         )
         if isinstance(turn_context, dict):
             turn_context["dag_run_id"] = record.dag_run_id

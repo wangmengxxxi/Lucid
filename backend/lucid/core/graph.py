@@ -27,6 +27,7 @@ from .state import (
     AgentState,
     estimate_messages_tokens,
     fold_old_tool_messages,
+    sanitize_dangling_tool_calls,
     split_into_turns,
     trim_context_messages,
 )
@@ -298,9 +299,22 @@ def build_agent_graph(
             skill_index=skill_index,
             recalled_memory=recalled_prompt_block,
         )
-        msgs_for_llm: list[BaseMessage] = [SystemMessage(content=sys_prompt)] + [
-            m for m in folded_view if not isinstance(m, SystemMessage)
-        ]
+        # B7: 将用户在长任务运行中途追加的实时引导指令动态注入尾部（不破坏静态 Prompt Cache 前缀）
+        live_steer_notes = (turn_context or {}).get("steer_notes")
+        if isinstance(live_steer_notes, list):
+            cleaned_steers = [str(note).strip() for note in live_steer_notes if str(note).strip()]
+            if cleaned_steers:
+                steer_lines = "\n".join(f"- {s}" for s in cleaned_steers)
+                sys_prompt = (
+                    f"{sys_prompt}\n\n"
+                    f"【用户在任务运行中途追加的补充/纠偏指令（务必优先遵守）】\n{steer_lines}"
+                )
+
+        # B1 防御兜底：清洗/补齐因上次取消或崩溃遗留的悬空 tool_calls，杜绝 OpenAI/DeepSeek 400 锁死会话
+        safe_folded_view, _ = sanitize_dangling_tool_calls(
+            [m for m in folded_view if not isinstance(m, SystemMessage)]
+        )
+        msgs_for_llm: list[BaseMessage] = [SystemMessage(content=sys_prompt)] + safe_folded_view
 
         selected_tools = [d.tool for d in decision.selected]
         llm = llm_resolver()

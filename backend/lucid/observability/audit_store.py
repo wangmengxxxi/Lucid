@@ -100,11 +100,11 @@ class PostgresAuditStore:
             SELECT event_id, session_id, run_id, parent_run_id, node_id,
                    step_index, event_type, duration_ms, summary, payload, created_at
             FROM lucid_audit_events
-            WHERE run_id = %s
-            ORDER BY step_index ASC, created_at ASC
+            WHERE run_id = %s OR parent_run_id = %s
+            ORDER BY created_at ASC, step_index ASC
         """
         async with self._pool.connection() as conn:
-            cur = await conn.execute(sql, (run_id,))
+            cur = await conn.execute(sql, (run_id, run_id))
             rows = await cur.fetchall()
         return [self._row_to_event(row) for row in rows]
 
@@ -202,8 +202,8 @@ class InMemoryAuditStore:
         return filtered[:capped_limit]
 
     async def list_by_run(self, run_id: str) -> list[LucidEvent]:
-        filtered = [e for e in self._events if e.run_id == run_id]
-        filtered.sort(key=lambda e: (e.step_index, e.timestamp))
+        filtered = [e for e in self._events if e.run_id == run_id or e.parent_run_id == run_id]
+        filtered.sort(key=lambda e: (e.timestamp, e.step_index))
         return filtered
 
     async def delete_by_session(self, session_id: str) -> int:
