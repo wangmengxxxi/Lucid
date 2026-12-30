@@ -5,6 +5,9 @@ from typing import Iterable, Optional
 
 from lucid.schemas import (
     ConflictItem,
+    FactCardinality,
+    FactCategory,
+    FactSource,
     FactStatus,
     MemoryRecallBundle,
     MemoryRecallItem,
@@ -13,7 +16,7 @@ from lucid.schemas import (
 )
 
 from .embedding import EmbeddingClient
-from .memory_store import MemoryStore
+from .memory_store import L2_PROFILE_CONFLICT_REF, MemoryStore
 from .tokenizer import detect_time_range_hint, lexical_match_score
 
 # 纯寒暄 / 简短确认词集合（命中时直接跳过前置召回，避免引入上下文噪音）
@@ -136,22 +139,34 @@ class MemoryRecallEngine:
                 triggered=False, skip_reason="local_text_transform", retrieval_mode=self.retrieval_mode
             )
 
-        # 查出所有未裁决冲突，便于在命中对应实体时注入高危冲突警示
+        # 查出所有未裁决冲突（支持同一原事实挂多条冲突提案，以及 L2 核心画像跨层冲突）
         conflicts = await self._store.list_conflicts()
-        conflict_by_existing_id: dict[str, ConflictItem] = {}
+        conflicts_by_existing_id: dict[str, list[ConflictItem]] = {}
+        l2_profile_conflicts: list[ConflictItem] = []
         for item in conflicts:
-            if item.existing is not None:
-                conflict_by_existing_id[item.existing.fact_id] = item
+            if item.proposal.conflict_with == L2_PROFILE_CONFLICT_REF:
+                l2_profile_conflicts.append(item)
+            elif item.existing is not None:
+                conflicts_by_existing_id.setdefault(item.existing.fact_id, []).append(item)
 
-        # 1. 检索 L3 精确事实（实体精准命中 + 置顶关键事实 + 词法高分事实）
+        # 1. 检索 L3 精确事实（实体精准命中 + 置顶常驻规则/偏好 + 词法高分事实）
         all_active_facts = await self._store.list_facts(scope=scope, status=FactStatus.ACTIVE, limit=200)
         scored_facts: list[ScoredFact] = []
-        seen_fact_ids: set[str] = set()
+        seen_single_keys: set[tuple[str, str, str, str]] = set()
         matched_ent_lower = {e.lower() for e in matched_entities}
+        pinned_rule_count = 0
 
         for fact in all_active_facts:
-            conflict_item = conflict_by_existing_id.get(fact.fact_id)
-            proposal = conflict_item.proposal if conflict_item else None
+            conflict_list = conflicts_by_existing_id.get(fact.fact_id, [])
+            proposals = [c.proposal for c in conflict_list]
+            primary_proposal = proposals[0] if proposals else None
+
+            if fact.cardinality == FactCardinality.SINGLE:
+                skey = (fact.scope, fact.category.value, fact.entity.lower(), fact.key.lower())
+                if skey in seen_single_keys:
+                    continue
+
+            is_pinned_global_rule = fact.pinned and fact.category in (FactCategory.RULE, FactCategory.PREFERENCE)
 
             if fact.entity.lower() in matched_ent_lower:
                 score = 0.96 if fact.pinned else 0.92
@@ -160,10 +175,29 @@ class MemoryRecallEngine:
                         fact=fact,
                         score=score,
                         reason=f"实体精准命中：{fact.entity}",
-                        conflict_proposal=proposal,
+                        conflict_proposal=primary_proposal,
+                        conflict_proposals=proposals,
                     )
                 )
-                seen_fact_ids.add(fact.fact_id)
+                if fact.cardinality == FactCardinality.SINGLE:
+                    seen_single_keys.add((fact.scope, fact.category.value, fact.entity.lower(), fact.key.lower()))
+                if is_pinned_global_rule:
+                    pinned_rule_count += 1
+                continue
+
+            if is_pinned_global_rule and pinned_rule_count < 5:
+                scored_facts.append(
+                    ScoredFact(
+                        fact=fact,
+                        score=0.88,
+                        reason="置顶常驻规则/偏好",
+                        conflict_proposal=primary_proposal,
+                        conflict_proposals=proposals,
+                    )
+                )
+                if fact.cardinality == FactCardinality.SINGLE:
+                    seen_single_keys.add((fact.scope, fact.category.value, fact.entity.lower(), fact.key.lower()))
+                pinned_rule_count += 1
                 continue
 
             lex = lexical_match_score(
@@ -177,14 +211,16 @@ class MemoryRecallEngine:
                         fact=fact,
                         score=min(0.90, round(lex + (0.08 if fact.pinned else 0.0), 4)),
                         reason="关键词匹配精确事实",
-                        conflict_proposal=proposal,
+                        conflict_proposal=primary_proposal,
+                        conflict_proposals=proposals,
                     )
                 )
-                seen_fact_ids.add(fact.fact_id)
+                if fact.cardinality == FactCardinality.SINGLE:
+                    seen_single_keys.add((fact.scope, fact.category.value, fact.entity.lower(), fact.key.lower()))
 
-        # 去重：同一 (scope, category, entity, key) 单值只保留最高版本，多值可并存
-        scored_facts.sort(key=lambda s: (s.score, s.fact.pinned, s.fact.version), reverse=True)
-        fact_limit = max(2, self._top_k)
+        # 排序并保留置顶常驻规则与高分召回事实，避免互相挤出 Top-K
+        scored_facts.sort(key=lambda s: (s.score, s.fact.pinned, s.fact.locked, s.fact.version), reverse=True)
+        fact_limit = max(2, self._top_k) + min(3, pinned_rule_count)
         chosen_facts = scored_facts[:fact_limit]
 
         # 2. 检索 L4 情景历史记忆（支持相对时间线索与可选 pgvector 混合检索）
@@ -232,15 +268,19 @@ class MemoryRecallEngine:
 
         for sf in chosen_facts:
             f = sf.fact
-            has_conf = sf.conflict_proposal is not None
+            proposals = sf.conflict_proposals or ([sf.conflict_proposal] if sf.conflict_proposal else [])
+            has_conf = bool(proposals)
             hint: Optional[str] = None
-            if sf.conflict_proposal is not None:
-                prop = sf.conflict_proposal
-                hint = (
-                    f"{f.entity}.{f.key} 当前生效值为「{f.value}」（{f.source.value}），"
-                    f"但存在待审核冲突提案「{prop.value}」（proposal_id={prop.fact_id}）"
-                )
-                conflict_warnings.append(hint)
+            if proposals:
+                per_hints: list[str] = []
+                for prop in proposals[:3]:
+                    item_hint = (
+                        f"{f.entity}.{f.key} 当前生效值为「{f.value}」（{f.source.value}），"
+                        f"但存在待审核冲突提案「{prop.value}」（proposal_id={prop.fact_id}）"
+                    )
+                    conflict_warnings.append(item_hint)
+                    per_hints.append(item_hint)
+                hint = "；".join(per_hints)
             recall_items.append(
                 MemoryRecallItem(
                     memory_id=f.fact_id,
@@ -251,6 +291,14 @@ class MemoryRecallEngine:
                     has_conflict=has_conf,
                     conflict_hint=hint,
                 )
+            )
+
+        # 注入与 L2 核心画像（profile.md）存在待裁决冲突的提案提醒（以 L2 画像为准）
+        for l2_conf in l2_profile_conflicts[:2]:
+            prop = l2_conf.proposal
+            conflict_warnings.append(
+                f"L2 核心画像（profile.md）与待审核提案 {prop.entity}.{prop.key}=「{prop.value}」存在冲突"
+                f"（proposal_id={prop.fact_id}），请严格以 L2 核心画像为准，必要时先向用户确认"
             )
 
         for se in chosen_episodes:
@@ -291,8 +339,15 @@ class MemoryRecallEngine:
             lines.append("【本轮召回的精确事实（L3 Facts）】")
             for sf in facts:
                 f = sf.fact
-                lock_tag = " [已锁定]" if f.locked else ""
-                lines.append(f"- ({f.fact_id}) [{f.category.value}] {f.entity}.{f.key} = {f.value}{lock_tag}")
+                tags: list[str] = []
+                if f.locked:
+                    tags.append("已锁定")
+                if f.pinned and f.category in (FactCategory.RULE, FactCategory.PREFERENCE):
+                    tags.append("置顶常驻")
+                if f.source == FactSource.AUTO_EXTRACTED and not f.locked:
+                    tags.append("自动提炼·低权威")
+                tag_str = f" [{' · '.join(tags)}]" if tags else ""
+                lines.append(f"- ({f.fact_id}) [{f.category.value}] {f.entity}.{f.key} = {f.value}{tag_str}")
         if episodes:
             lines.append("【本轮召回的历史情景记忆（L4 Episodes，附发生时间）】")
             for se in episodes:

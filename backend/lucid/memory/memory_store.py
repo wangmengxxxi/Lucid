@@ -44,6 +44,8 @@ from .tokenizer import (
 
 logger = logging.getLogger("lucid.memory.store")
 
+L2_PROFILE_CONFLICT_REF = "__l2_profile__"
+
 _SOURCE_AUTHORITY: dict[FactSource, int] = {
     FactSource.USER_MANUAL: 4,
     FactSource.USER_EXPLICIT: 3,
@@ -246,6 +248,22 @@ class MemoryStore(Protocol):
 
     async def list_conflicts(self, *, entity: Optional[str] = None) -> list[ConflictItem]: ...
 
+    async def create_conflict_proposal(
+        self,
+        *,
+        entity: str,
+        key: str,
+        value: str,
+        category: FactCategory = FactCategory.OTHER,
+        scope: str = "global",
+        source: FactSource = FactSource.AUTO_EXTRACTED,
+        confidence: float = 0.8,
+        conflict_with: Optional[str] = None,
+        note: str = "",
+        source_session_id: Optional[str] = None,
+        source_run_id: Optional[str] = None,
+    ) -> FactUpsertResult: ...
+
     async def resolve_conflict(
         self,
         proposal_fact_id: str,
@@ -383,13 +401,19 @@ class PostgresMemoryStore:
                 cur = await conn.execute(
                     """
                     SELECT * FROM lucid_facts
-                    WHERE scope = %s AND category = %s AND entity = %s AND key = %s AND status = 'active'
+                    WHERE scope = %s AND category = %s
+                      AND LOWER(entity) = LOWER(%s) AND LOWER(key) = LOWER(%s)
+                      AND status = 'active'
                     ORDER BY version DESC, updated_at DESC
                     """,
                     (clean_scope, category.value, clean_entity, clean_key),
                 )
                 active_rows = await cur.fetchall()
                 active_items = [self._row_to_fact(r) for r in active_rows]
+                if active_items:
+                    # 统一沿用已有记录的主体/键名大小写，防止 Lucid vs lucid 大小写漂移
+                    clean_entity = active_items[0].entity
+                    clean_key = active_items[0].key
 
                 # 多值共存模式（或既有数据已是多值共存）
                 effective_card = cardinality
@@ -750,6 +774,19 @@ class PostgresMemoryStore:
                     """,
                     (now, now, fact_id),
                 )
+                # 级联关闭关联此原事实的待裁决冲突提案，避免残留孤儿冲突卡片
+                await conn.execute(
+                    """
+                    UPDATE lucid_facts
+                    SET status = 'deleted', valid_to = %s, updated_at = %s,
+                        note = CASE
+                            WHEN note = '' THEN '关联原事实已删除，自动关闭待裁决冲突'
+                            ELSE note || '（关联原事实已删除，自动关闭）'
+                        END
+                    WHERE status = 'pending_review' AND conflict_with = %s
+                    """,
+                    (now, now, fact_id),
+                )
                 await self._insert_revision_tx(
                     conn,
                     memory_type="fact",
@@ -794,13 +831,110 @@ class PostgresMemoryStore:
             result: list[ConflictItem] = []
             for prop in proposals:
                 existing: Optional[FactItem] = None
-                if prop.conflict_with:
+                if prop.conflict_with and prop.conflict_with != L2_PROFILE_CONFLICT_REF:
                     cur2 = await conn.execute("SELECT * FROM lucid_facts WHERE fact_id = %s", (prop.conflict_with,))
                     row2 = await cur2.fetchone()
                     if row2:
                         existing = self._row_to_fact(row2)
+                if existing is not None and existing.status == FactStatus.DELETED:
+                    continue
                 result.append(ConflictItem(proposal=prop, existing=existing))
         return result
+
+    async def create_conflict_proposal(
+        self,
+        *,
+        entity: str,
+        key: str,
+        value: str,
+        category: FactCategory = FactCategory.OTHER,
+        scope: str = "global",
+        source: FactSource = FactSource.AUTO_EXTRACTED,
+        confidence: float = 0.8,
+        conflict_with: Optional[str] = None,
+        note: str = "",
+        source_session_id: Optional[str] = None,
+        source_run_id: Optional[str] = None,
+    ) -> FactUpsertResult:
+        """直接挂起一条跨键或跨 L2 核心画像的待审核冲突提案（自动去重）。"""
+        clean_entity = entity.strip()
+        clean_key = key.strip()
+        clean_value = value.strip()
+        clean_scope = scope.strip() or "global"
+        clean_note = note.strip()
+        if not clean_entity or not clean_key or not clean_value:
+            raise ValueError("entity、key 与 value 均不能为空")
+        _validate_no_secret(clean_value, clean_note, label="冲突提案")
+
+        now = datetime.now(timezone.utc)
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                existing: Optional[FactItem] = None
+                if conflict_with and conflict_with != L2_PROFILE_CONFLICT_REF:
+                    cur_ex = await conn.execute("SELECT * FROM lucid_facts WHERE fact_id = %s", (conflict_with,))
+                    row_ex = await cur_ex.fetchone()
+                    if row_ex:
+                        existing = self._row_to_fact(row_ex)
+
+                cur_dup = await conn.execute(
+                    """
+                    SELECT * FROM lucid_facts
+                    WHERE status = 'pending_review'
+                      AND COALESCE(conflict_with, '') = COALESCE(%s, '')
+                      AND LOWER(entity) = LOWER(%s) AND LOWER(key) = LOWER(%s) AND value = %s
+                    LIMIT 1
+                    """,
+                    (conflict_with, clean_entity, clean_key, clean_value),
+                )
+                dup_row = await cur_dup.fetchone()
+                if dup_row:
+                    dup_item = self._row_to_fact(dup_row)
+                    return FactUpsertResult(
+                        action="conflict_pending",
+                        fact=dup_item,
+                        previous_fact=existing,
+                        message="已存在相同的待审核冲突提案",
+                    )
+
+                proposal = await self._insert_fact_tx(
+                    conn,
+                    scope=clean_scope,
+                    category=category,
+                    entity=clean_entity,
+                    key=clean_key,
+                    value=clean_value,
+                    cardinality=FactCardinality.SINGLE,
+                    status=FactStatus.PENDING_REVIEW,
+                    source=source,
+                    locked=False,
+                    pinned=False,
+                    confidence=confidence,
+                    version=(existing.version + 1) if existing else 1,
+                    superseded_by=None,
+                    conflict_with=conflict_with,
+                    valid_from=now,
+                    valid_to=None,
+                    source_session_id=source_session_id,
+                    source_run_id=source_run_id,
+                    note=clean_note or "检测到跨规则或跨画像潜在冲突，待人工确认",
+                    now=now,
+                )
+                await self._insert_revision_tx(
+                    conn,
+                    memory_type="fact",
+                    memory_id=proposal.fact_id,
+                    action="conflict_pending",
+                    before=existing.model_dump(mode="json") if existing else None,
+                    after=proposal.model_dump(mode="json"),
+                    actor=source.value,
+                    reason=clean_note or "检测到跨规则或跨画像冲突",
+                )
+                return FactUpsertResult(
+                    action="conflict_pending",
+                    fact=proposal,
+                    previous_fact=existing,
+                    message="检测到与已有规则或核心画像冲突，已挂起为待审核提案",
+                )
 
     async def resolve_conflict(
         self,
@@ -817,7 +951,7 @@ class PostgresMemoryStore:
         async with self._pool.connection() as conn:
             async with conn.transaction():
                 existing: Optional[FactItem] = None
-                if proposal.conflict_with:
+                if proposal.conflict_with and proposal.conflict_with != L2_PROFILE_CONFLICT_REF:
                     cur = await conn.execute("SELECT * FROM lucid_facts WHERE fact_id = %s", (proposal.conflict_with,))
                     row = await cur.fetchone()
                     if row:
@@ -847,12 +981,13 @@ class PostgresMemoryStore:
                     return existing or proposal.model_copy(update={"status": FactStatus.DELETED})
 
                 if action == ConflictAction.ACCEPT_NEW:
-                    # 将同一单值键下所有当前 active 记录置为 superseded
+                    # 1. 将同一单值键下（忽略大小写）所有当前 active 记录置为 superseded
                     await conn.execute(
                         """
                         UPDATE lucid_facts
                         SET status = 'superseded', valid_to = %s, superseded_by = %s, updated_at = %s
-                        WHERE scope = %s AND category = %s AND entity = %s AND key = %s
+                        WHERE scope = %s AND category = %s
+                          AND LOWER(entity) = LOWER(%s) AND LOWER(key) = LOWER(%s)
                           AND status = 'active' AND cardinality = 'single'
                         """,
                         (
@@ -865,6 +1000,30 @@ class PostgresMemoryStore:
                             proposal.key,
                         ),
                     )
+                    # 2. 若属于跨 Key 冲突，也同步将 conflict_with 指向的原活跃单值事实置为 superseded
+                    if existing is not None and existing.status == FactStatus.ACTIVE and existing.cardinality == FactCardinality.SINGLE:
+                        await conn.execute(
+                            """
+                            UPDATE lucid_facts
+                            SET status = 'superseded', valid_to = %s, superseded_by = %s, updated_at = %s
+                            WHERE fact_id = %s AND status = 'active'
+                            """,
+                            (now, proposal_fact_id, now, existing.fact_id),
+                        )
+                    # 3. 自动关闭挂在旧事实名下的其他兄弟待裁决提案，避免残留孤儿冲突
+                    if existing is not None:
+                        await conn.execute(
+                            """
+                            UPDATE lucid_facts
+                            SET status = 'deleted', valid_to = %s, updated_at = %s,
+                                note = CASE
+                                    WHEN note = '' THEN '原事实已被其他裁决取代，自动关闭旧提案'
+                                    ELSE note || '（原事实已被其他裁决取代，自动关闭）'
+                                END
+                            WHERE status = 'pending_review' AND conflict_with = %s AND fact_id <> %s
+                            """,
+                            (now, now, existing.fact_id, proposal_fact_id),
+                        )
                     new_version = (existing.version + 1) if existing else proposal.version
                     cur = await conn.execute(
                         """
@@ -1337,7 +1496,12 @@ class PostgresMemoryStore:
                 SELECT
                     (SELECT COUNT(*) FROM lucid_facts WHERE status = 'active') AS active_facts,
                     (SELECT COUNT(*) FROM lucid_facts WHERE status = 'active' AND locked = TRUE) AS locked_facts,
-                    (SELECT COUNT(*) FROM lucid_facts WHERE status = 'pending_review') AS pending_conflicts,
+                    (
+                        SELECT COUNT(*) FROM lucid_facts p
+                        LEFT JOIN lucid_facts e ON p.conflict_with = e.fact_id
+                        WHERE p.status = 'pending_review'
+                          AND (e.fact_id IS NULL OR e.status <> 'deleted')
+                    ) AS pending_conflicts,
                     (SELECT COUNT(*) FROM lucid_episodes WHERE status = 'active') AS active_episodes
                 """
             )
@@ -1577,11 +1741,14 @@ class InMemoryMemoryStore:
             for f in self._facts.values()
             if f.scope == clean_scope
             and f.category == category
-            and f.entity == clean_entity
-            and f.key == clean_key
+            and f.entity.lower() == clean_entity.lower()
+            and f.key.lower() == clean_key.lower()
             and f.status == FactStatus.ACTIVE
         ]
         active_items.sort(key=lambda x: (x.version, x.updated_at), reverse=True)
+        if active_items:
+            clean_entity = active_items[0].entity
+            clean_key = active_items[0].key
 
         effective_card = cardinality
         if any(item.cardinality == FactCardinality.MULTI for item in active_items):
@@ -1867,6 +2034,14 @@ class InMemoryMemoryStore:
         self._facts[fact_id] = existing.model_copy(
             update={"status": FactStatus.DELETED, "valid_to": now, "updated_at": now}
         )
+        # 级联关闭关联此原事实的待裁决冲突提案，避免残留孤儿冲突卡片
+        for fid, item in list(self._facts.items()):
+            if item.status == FactStatus.PENDING_REVIEW and item.conflict_with == fact_id:
+                suffix = "关联原事实已删除，自动关闭待裁决冲突"
+                next_note = f"{item.note}（{suffix}）" if item.note else suffix
+                self._facts[fid] = item.model_copy(
+                    update={"status": FactStatus.DELETED, "valid_to": now, "updated_at": now, "note": next_note}
+                )
         self._record_rev(
             memory_type="fact",
             memory_id=fact_id,
@@ -1894,13 +2069,101 @@ class InMemoryMemoryStore:
             if f.status == FactStatus.PENDING_REVIEW and (not ent_q or ent_q in f.entity.lower())
         ]
         proposals.sort(key=lambda x: x.created_at, reverse=True)
-        return [
-            ConflictItem(
-                proposal=p,
-                existing=self._facts.get(p.conflict_with) if p.conflict_with else None,
+        out: list[ConflictItem] = []
+        for p in proposals:
+            ex = (
+                self._facts.get(p.conflict_with)
+                if (p.conflict_with and p.conflict_with != L2_PROFILE_CONFLICT_REF)
+                else None
             )
-            for p in proposals
-        ]
+            if ex is not None and ex.status == FactStatus.DELETED:
+                continue
+            out.append(ConflictItem(proposal=p, existing=ex))
+        return out
+
+    async def create_conflict_proposal(
+        self,
+        *,
+        entity: str,
+        key: str,
+        value: str,
+        category: FactCategory = FactCategory.OTHER,
+        scope: str = "global",
+        source: FactSource = FactSource.AUTO_EXTRACTED,
+        confidence: float = 0.8,
+        conflict_with: Optional[str] = None,
+        note: str = "",
+        source_session_id: Optional[str] = None,
+        source_run_id: Optional[str] = None,
+    ) -> FactUpsertResult:
+        clean_entity = entity.strip()
+        clean_key = key.strip()
+        clean_value = value.strip()
+        clean_scope = scope.strip() or "global"
+        clean_note = note.strip()
+        if not clean_entity or not clean_key or not clean_value:
+            raise ValueError("entity、key 与 value 均不能为空")
+        _validate_no_secret(clean_value, clean_note, label="冲突提案")
+
+        existing = (
+            self._facts.get(conflict_with)
+            if (conflict_with and conflict_with != L2_PROFILE_CONFLICT_REF)
+            else None
+        )
+        for item in self._facts.values():
+            if (
+                item.status == FactStatus.PENDING_REVIEW
+                and (item.conflict_with or "") == (conflict_with or "")
+                and item.entity.lower() == clean_entity.lower()
+                and item.key.lower() == clean_key.lower()
+                and item.value == clean_value
+            ):
+                return FactUpsertResult(
+                    action="conflict_pending",
+                    fact=item,
+                    previous_fact=existing,
+                    message="已存在相同的待审核冲突提案",
+                )
+
+        now = datetime.now(timezone.utc)
+        proposal = FactItem(
+            fact_id=f"fact_{uuid4().hex[:12]}",
+            scope=clean_scope,
+            category=category,
+            entity=clean_entity,
+            key=clean_key,
+            value=clean_value,
+            cardinality=FactCardinality.SINGLE,
+            status=FactStatus.PENDING_REVIEW,
+            source=source,
+            locked=False,
+            pinned=False,
+            confidence=confidence,
+            version=(existing.version + 1) if existing else 1,
+            conflict_with=conflict_with,
+            valid_from=now,
+            source_session_id=source_session_id,
+            source_run_id=source_run_id,
+            note=clean_note or "检测到跨规则或跨画像潜在冲突，待人工确认",
+            created_at=now,
+            updated_at=now,
+        )
+        self._facts[proposal.fact_id] = proposal
+        self._record_rev(
+            memory_type="fact",
+            memory_id=proposal.fact_id,
+            action="conflict_pending",
+            before=existing.model_dump(mode="json") if existing else None,
+            after=proposal.model_dump(mode="json"),
+            actor=source.value,
+            reason=clean_note or "检测到跨规则或跨画像冲突",
+        )
+        return FactUpsertResult(
+            action="conflict_pending",
+            fact=proposal,
+            previous_fact=existing,
+            message="检测到与已有规则或核心画像冲突，已挂起为待审核提案",
+        )
 
     async def resolve_conflict(
         self,
@@ -1912,7 +2175,11 @@ class InMemoryMemoryStore:
         proposal = self._facts.get(proposal_fact_id)
         if proposal is None or proposal.status != FactStatus.PENDING_REVIEW:
             return None
-        existing = self._facts.get(proposal.conflict_with) if proposal.conflict_with else None
+        existing = (
+            self._facts.get(proposal.conflict_with)
+            if (proposal.conflict_with and proposal.conflict_with != L2_PROFILE_CONFLICT_REF)
+            else None
+        )
         now = datetime.now(timezone.utc)
 
         if action == ConflictAction.KEEP_OLD:
@@ -1935,8 +2202,8 @@ class InMemoryMemoryStore:
                 if (
                     item.scope == proposal.scope
                     and item.category == proposal.category
-                    and item.entity == proposal.entity
-                    and item.key == proposal.key
+                    and item.entity.lower() == proposal.entity.lower()
+                    and item.key.lower() == proposal.key.lower()
                     and item.status == FactStatus.ACTIVE
                     and item.cardinality == FactCardinality.SINGLE
                 ):
@@ -1948,6 +2215,32 @@ class InMemoryMemoryStore:
                             "updated_at": now,
                         }
                     )
+            if (
+                existing is not None
+                and existing.fact_id in self._facts
+                and self._facts[existing.fact_id].status == FactStatus.ACTIVE
+                and self._facts[existing.fact_id].cardinality == FactCardinality.SINGLE
+            ):
+                self._facts[existing.fact_id] = self._facts[existing.fact_id].model_copy(
+                    update={
+                        "status": FactStatus.SUPERSEDED,
+                        "valid_to": now,
+                        "superseded_by": proposal_fact_id,
+                        "updated_at": now,
+                    }
+                )
+            if existing is not None:
+                for fid, item in list(self._facts.items()):
+                    if (
+                        fid != proposal_fact_id
+                        and item.status == FactStatus.PENDING_REVIEW
+                        and item.conflict_with == existing.fact_id
+                    ):
+                        suffix = "原事实已被其他裁决取代，自动关闭旧提案"
+                        next_note = f"{item.note}（{suffix}）" if item.note else suffix
+                        self._facts[fid] = item.model_copy(
+                            update={"status": FactStatus.DELETED, "valid_to": now, "updated_at": now, "note": next_note}
+                        )
             accepted = proposal.model_copy(
                 update={
                     "status": FactStatus.ACTIVE,
@@ -2216,9 +2509,19 @@ class InMemoryMemoryStore:
 
     async def get_counts(self) -> dict[str, int]:
         active_facts = [f for f in self._facts.values() if f.status == FactStatus.ACTIVE]
+        pending_conflicts = sum(
+            1
+            for f in self._facts.values()
+            if f.status == FactStatus.PENDING_REVIEW
+            and not (
+                f.conflict_with
+                and f.conflict_with in self._facts
+                and self._facts[f.conflict_with].status == FactStatus.DELETED
+            )
+        )
         return {
             "active_facts": len(active_facts),
             "locked_facts": sum(1 for f in active_facts if f.locked),
-            "pending_conflicts": sum(1 for f in self._facts.values() if f.status == FactStatus.PENDING_REVIEW),
+            "pending_conflicts": pending_conflicts,
             "active_episodes": sum(1 for e in self._episodes.values() if e.status == EpisodeStatus.ACTIVE),
         }

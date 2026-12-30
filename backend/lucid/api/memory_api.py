@@ -21,6 +21,7 @@ from lucid.schemas import (
     FactStatus,
     FactUpdateRequest,
     FactUpsertResult,
+    MemoryAuditReport,
     MemoryRevisionItem,
     MemorySearchResult,
     MemoryStatsDTO,
@@ -273,6 +274,19 @@ async def list_revisions(
 async def get_stats(request: Request) -> ApiResponse[MemoryStatsDTO]:
     svc = _get_memory_service(request)
     return ApiResponse.ok(await svc.get_stats())
+
+
+@router.get(
+    "/audit",
+    response_model=ApiResponse[MemoryAuditReport],
+    summary="一键记忆体检：扫描过时快照、同义重复键与跨层规则冲突",
+)
+async def audit_memories(
+    request: Request,
+    scope: Optional[str] = Query(default=None),
+) -> ApiResponse[MemoryAuditReport]:
+    svc = _get_memory_service(request)
+    return ApiResponse.ok(await svc.audit_memories(scope=scope))
 
 
 @router.post(

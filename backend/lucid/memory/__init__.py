@@ -14,7 +14,12 @@ from .embedding import (
     OpenAICompatibleEmbeddingClient,
     create_embedding_client,
 )
-from .memory_store import InMemoryMemoryStore, MemoryStore, PostgresMemoryStore
+from .memory_store import (
+    L2_PROFILE_CONFLICT_REF,
+    InMemoryMemoryStore,
+    MemoryStore,
+    PostgresMemoryStore,
+)
 from .message_store import InMemoryMessageStore, MessageStore, PostgresMessageStore
 from .profile_store import DEFAULT_PROFILE_CONTENT, ProfileStore
 from .recall import MemoryRecallEngine
@@ -36,6 +41,7 @@ __all__ = [
     "InMemoryArtifactStore",
     "InMemoryMemoryStore",
     "InMemoryMessageStore",
+    "L2_PROFILE_CONFLICT_REF",
     "MemoryConsolidator",
     "MemoryRecallEngine",
     "MemoryStore",

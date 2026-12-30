@@ -13,6 +13,7 @@ from lucid.memory import (
     ProfileStore,
     build_artifact_reference_card,
 )
+from lucid.memory.consolidator import audit_memory_hygiene
 from lucid.schemas import (
     ArtifactMeta,
     ArtifactReadResult,
@@ -30,6 +31,7 @@ from lucid.schemas import (
     FactSource,
     FactStatus,
     FactUpsertResult,
+    MemoryAuditReport,
     MemoryRecallBundle,
     MemoryRevisionItem,
     MemorySearchResult,
@@ -333,6 +335,7 @@ class MemoryService:
             messages=messages,
             scope=scope,
             run_id=run_id,
+            profile_text=self._profile.load_text(),
         )
 
     async def consolidate_session(self, session_id: str, *, scope: str = "global") -> ConsolidationReport:
@@ -343,7 +346,18 @@ class MemoryService:
             session_id=session_id,
             messages=all_msgs[-40:],
             scope=scope,
+            profile_text=self._profile.load_text(),
         )
+
+    async def audit_memories(self, *, scope: Optional[str] = None) -> MemoryAuditReport:
+        """执行记忆健康度体检：扫描过时快照、同义重复键与跨键/跨 L2 画像冲突。"""
+        active_facts = await self._store.list_facts(
+            scope=scope,
+            status=FactStatus.ACTIVE,
+            limit=300,
+        )
+        profile_text = self._profile.load_text()
+        return audit_memory_hygiene(active_facts=active_facts, profile_text=profile_text)
 
     # ---------- 大信息引用（Artifact） ----------
 

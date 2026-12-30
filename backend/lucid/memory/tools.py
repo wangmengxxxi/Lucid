@@ -36,8 +36,8 @@ class _UpsertFactArgs(BaseModel):
     cardinality: str = Field(default="single", description="single（单值覆盖）或 multi（多值共存）")
     note: str = Field(default="", description="可选备注说明")
     force_override: bool = Field(
-        default=True,
-        description="当用户明确下达更新指令时置为 true，允许更新旧值并留痕",
+        default=False,
+        description="仅当用户在本轮明确要求覆盖/替换已锁定旧记忆时才置为 true；常规记录必须保持 false，避免误覆写锁定记忆",
     )
 
 
@@ -139,7 +139,7 @@ def create_memory_tools(memory_service: Any) -> list[BaseTool]:
         category: str = "other",
         cardinality: str = "single",
         note: str = "",
-        force_override: bool = True,
+        force_override: bool = False,
         config: RunnableConfig = None,  # type: ignore[assignment]
     ) -> str:
         try:
