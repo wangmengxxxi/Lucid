@@ -330,6 +330,11 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_lucid_runs_status_updated
         ON lucid_runs (status, updated_at DESC)
     """,
+    # Phase 6: 扩展会话表支持绑定本地工作区目录（类 Codex / Antigravity 项目级对话）
+    """
+    ALTER TABLE lucid_sessions
+        ADD COLUMN IF NOT EXISTS workspace_path TEXT NULL
+    """,
 )
 
 

@@ -72,6 +72,7 @@ class PromptBuilder:
         summary: str = "",
         skill_index: str = "",
         recalled_memory: str = "",
+        workspace_path: Optional[str] = None,
     ) -> str:
         """按 Prompt Cache 友好顺序装配 System Prompt：静态稳定前缀在前，每轮动态内容在后。"""
         # 1. 静态稳定前缀（跨轮不变，最大化 KV Cache 命中）
@@ -83,6 +84,17 @@ class PromptBuilder:
             parts.append(skill_index.strip())
 
         # 2. 动态背景注入区（按轮变化，置于前缀之后）
+        if workspace_path and workspace_path.strip():
+            parts.append(
+                "【当前对话挂载的本地工作区目录】\n"
+                f"- 工作区根目录：`{workspace_path.strip()}`\n"
+                "- 你已获得该目录的沙盒文件访问能力：请直接调用 `list_workspace_files` 浏览目录结构、"
+                "`read_workspace_file` 读取源码与文档、`search_workspace_text` 全文检索关键字；"
+                "如需新建或修改该目录内文件，可调用 `write_workspace_file`（会自动触发人工审批确认后执行）。\n"
+                "- 当用户提到“当前项目/这个目录/本地代码/帮我看下里面的文件”时，直接针对上述目录调用工作区工具，无需反复询问路径。\n"
+                "- 当前项目拥有独立的项目级长期记忆作用域（自动融合用户全局偏好，并与其他项目严格隔离）；"
+                "在本项目内沉淀的架构约定、代码规范与排查结论会在同文件夹的多个会话间共享复用。"
+            )
         if recalled_memory.strip():
             parts.append(recalled_memory.strip())
         if summary.strip():

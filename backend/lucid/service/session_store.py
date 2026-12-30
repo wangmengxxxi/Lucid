@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from psycopg_pool import AsyncConnectionPool
 
-from lucid.schemas import SessionInfo
+from lucid.schemas import SessionInfo, derive_workspace_memory_scope
 
 
 class SessionStore(Protocol):
@@ -20,6 +20,7 @@ class SessionStore(Protocol):
         session_id: Optional[str] = None,
         session_type: Literal["chat", "task"] = "chat",
         task_id: Optional[str] = None,
+        workspace_path: Optional[str] = None,
     ) -> SessionInfo: ...
 
     async def get(self, session_id: str) -> Optional[SessionInfo]: ...
@@ -32,6 +33,10 @@ class SessionStore(Protocol):
     ) -> list[SessionInfo]: ...
 
     async def touch(self, session_id: str, *, new_title: Optional[str] = None) -> Optional[SessionInfo]: ...
+
+    async def set_workspace_path(
+        self, session_id: str, workspace_path: Optional[str]
+    ) -> Optional[SessionInfo]: ...
 
     async def delete(self, session_id: str) -> bool: ...
 
@@ -50,22 +55,27 @@ class PostgresSessionStore:
         session_id: Optional[str] = None,
         session_type: Literal["chat", "task"] = "chat",
         task_id: Optional[str] = None,
+        workspace_path: Optional[str] = None,
     ) -> SessionInfo:
         sid = session_id or f"sess_{uuid4().hex[:12]}"
         now = datetime.now(timezone.utc)
         sql = """
-            INSERT INTO lucid_sessions (session_id, title, persona, session_type, task_id, created_at, updated_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
-            RETURNING session_id, title, persona, session_type, task_id, created_at, updated_at
+            INSERT INTO lucid_sessions (
+                session_id, title, persona, session_type, task_id, workspace_path, created_at, updated_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING session_id, title, persona, session_type, task_id, workspace_path, created_at, updated_at
         """
         async with self._pool.connection() as conn:
-            cur = await conn.execute(sql, (sid, title, persona, session_type, task_id, now, now))
+            cur = await conn.execute(
+                sql, (sid, title, persona, session_type, task_id, workspace_path, now, now)
+            )
             row = await cur.fetchone()
         return self._row_to_session(row)
 
     async def get(self, session_id: str) -> Optional[SessionInfo]:
         sql = """
-            SELECT session_id, title, persona, session_type, task_id, created_at, updated_at
+            SELECT session_id, title, persona, session_type, task_id, workspace_path, created_at, updated_at
             FROM lucid_sessions
             WHERE session_id = %s
         """
@@ -85,7 +95,7 @@ class PostgresSessionStore:
             if session_type is not None:
                 cur = await conn.execute(
                     """
-                    SELECT session_id, title, persona, session_type, task_id, created_at, updated_at
+                    SELECT session_id, title, persona, session_type, task_id, workspace_path, created_at, updated_at
                     FROM lucid_sessions
                     WHERE session_type = %s
                     ORDER BY updated_at DESC
@@ -96,7 +106,7 @@ class PostgresSessionStore:
             else:
                 cur = await conn.execute(
                     """
-                    SELECT session_id, title, persona, session_type, task_id, created_at, updated_at
+                    SELECT session_id, title, persona, session_type, task_id, workspace_path, created_at, updated_at
                     FROM lucid_sessions
                     ORDER BY updated_at DESC
                     LIMIT %s
@@ -113,7 +123,7 @@ class PostgresSessionStore:
                 UPDATE lucid_sessions
                 SET updated_at = %s, title = %s
                 WHERE session_id = %s
-                RETURNING session_id, title, persona, session_type, task_id, created_at, updated_at
+                RETURNING session_id, title, persona, session_type, task_id, workspace_path, created_at, updated_at
             """
             params = (now, new_title, session_id)
         else:
@@ -121,12 +131,27 @@ class PostgresSessionStore:
                 UPDATE lucid_sessions
                 SET updated_at = %s
                 WHERE session_id = %s
-                RETURNING session_id, title, persona, session_type, task_id, created_at, updated_at
+                RETURNING session_id, title, persona, session_type, task_id, workspace_path, created_at, updated_at
             """
             params = (now, session_id)
 
         async with self._pool.connection() as conn:
             cur = await conn.execute(sql, params)
+            row = await cur.fetchone()
+        return self._row_to_session(row) if row else None
+
+    async def set_workspace_path(
+        self, session_id: str, workspace_path: Optional[str]
+    ) -> Optional[SessionInfo]:
+        now = datetime.now(timezone.utc)
+        sql = """
+            UPDATE lucid_sessions
+            SET workspace_path = %s, updated_at = %s
+            WHERE session_id = %s
+            RETURNING session_id, title, persona, session_type, task_id, workspace_path, created_at, updated_at
+        """
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, (workspace_path, now, session_id))
             row = await cur.fetchone()
         return self._row_to_session(row) if row else None
 
@@ -144,6 +169,7 @@ class PostgresSessionStore:
             persona=row["persona"],
             session_type=row.get("session_type") or "chat",
             task_id=row.get("task_id"),
+            workspace_path=row.get("workspace_path"),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -163,6 +189,7 @@ class InMemorySessionStore:
         session_id: Optional[str] = None,
         session_type: Literal["chat", "task"] = "chat",
         task_id: Optional[str] = None,
+        workspace_path: Optional[str] = None,
     ) -> SessionInfo:
         sid = session_id or f"sess_{uuid4().hex[:12]}"
         now = datetime.now(timezone.utc)
@@ -172,6 +199,7 @@ class InMemorySessionStore:
             persona=persona,
             session_type=session_type,
             task_id=task_id,
+            workspace_path=workspace_path,
             created_at=now,
             updated_at=now,
         )
@@ -203,6 +231,22 @@ class InMemorySessionStore:
             update={
                 "updated_at": datetime.now(timezone.utc),
                 "title": new_title if new_title is not None else info.title,
+            }
+        )
+        self._sessions[session_id] = updated
+        return updated
+
+    async def set_workspace_path(
+        self, session_id: str, workspace_path: Optional[str]
+    ) -> Optional[SessionInfo]:
+        info = self._sessions.get(session_id)
+        if info is None:
+            return None
+        updated = info.model_copy(
+            update={
+                "workspace_path": workspace_path,
+                "memory_scope": derive_workspace_memory_scope(workspace_path),
+                "updated_at": datetime.now(timezone.utc),
             }
         )
         self._sessions[session_id] = updated
