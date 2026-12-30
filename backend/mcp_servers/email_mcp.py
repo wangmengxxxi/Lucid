@@ -37,7 +37,7 @@ def _smtp_config() -> dict[str, str]:
 
 @mcp.tool()
 def check_email_config() -> str:
-    """检查当前邮件 MCP 的草稿目录与 SMTP 配置状态（绝不输出真实密码）。"""
+    """检查当前邮件 MCP 的草稿目录与 SMTP 发信配置状态（仅在准备发送邮件或用户显式询问配置时调用，起草本地草稿无需提前调用；绝不输出真实密码）。"""
     cfg = _smtp_config()
     ready = bool(cfg["host"] and cfg["user"] and cfg["password"])
     return json.dumps(
@@ -54,7 +54,7 @@ def check_email_config() -> str:
 
 @mcp.tool()
 def create_email_draft(to: str, subject: str, body: str) -> str:
-    """创建并保存一份本地邮件草稿，供用户审阅确认后再决定是否发送。"""
+    """直接创建并保存一份本地邮件草稿（本地草稿箱始终可用，无需依赖 SMTP 配置或提前调用 check_email_config），供用户审阅确认后再决定是否发送。"""
     if not to.strip() or "@" not in to:
         return f"草稿创建失败：收件人邮箱格式不合法 ({to!r})。"
     if not subject.strip():

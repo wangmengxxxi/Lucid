@@ -133,15 +133,26 @@ def _score_episode_candidates(
     if not filtered:
         return []
 
-    # 演进链主题继承：若新活跃情景通过 supersedes_id 取代了高匹配旧情景，
-    # 则新情景继承旧情景的主题相关性，保证用户询问旧症状时最新解决进展排在 Top 1
+    # 演进链多跳主题继承：若新活跃情景沿 supersedes_id 链路取代了 1 跳或多跳前的高匹配旧情景，
+    # 则按 0.92^hop 衰减继承整条祖先链的最高主题相关性，保证询问早期症状时最新定型结论稳居 Top 1
     rel_by_id: dict[str, tuple[float, float]] = {ep.episode_id: (lex, vec) for ep, lex, vec, _ in filtered}
+    parent_by_id: dict[str, Optional[str]] = {ep.episode_id: ep.supersedes_id for ep, _, _, _ in filtered}
     boosted_filtered: list[tuple[EpisodeItem, float, float, float]] = []
     for ep, lex, vec, rec in filtered:
-        if ep.status == EpisodeStatus.ACTIVE and ep.supersedes_id and ep.supersedes_id in rel_by_id:
-            old_lex, old_vec = rel_by_id[ep.supersedes_id]
-            lex = max(lex, round(old_lex * 0.92, 4))
-            vec = max(vec, round(old_vec * 0.92, 4))
+        if ep.status == EpisodeStatus.ACTIVE and ep.supersedes_id:
+            cur_anc = ep.supersedes_id
+            visited: set[str] = {ep.episode_id}
+            decay = 0.92
+            hop = 0
+            while cur_anc and cur_anc not in visited and hop < 10:
+                visited.add(cur_anc)
+                if cur_anc in rel_by_id:
+                    anc_lex, anc_vec = rel_by_id[cur_anc]
+                    lex = max(lex, round(anc_lex * decay, 4))
+                    vec = max(vec, round(anc_vec * decay, 4))
+                cur_anc = parent_by_id.get(cur_anc)
+                decay *= 0.92
+                hop += 1
         boosted_filtered.append((ep, lex, vec, rec))
     filtered = boosted_filtered
 

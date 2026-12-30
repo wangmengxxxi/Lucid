@@ -192,6 +192,19 @@ def validate_task_plan(
                 dependents[dep_id].append(nid)
         node.depends_on = clean_deps
 
+        # 校验 input_refs 存在性，防止引用不存在的幻觉节点黑板
+        clean_refs: list[str] = []
+        for ref in node.input_refs:
+            ref_id = ref.strip()
+            if not ref_id or ref_id in clean_refs:
+                continue
+            if ref_id == nid:
+                raise PlanValidationError(f"节点 `{nid}` 的 input_refs 不能引用自身。")
+            if ref_id not in node_map and ref_id not in completed_ext:
+                raise PlanValidationError(f"节点 `{nid}` 的 input_refs 引用了不存在的节点 `{ref_id}`。")
+            clean_refs.append(ref_id)
+        node.input_refs = clean_refs
+
         # 校验 Skill 列表与每节点上限
         dedup_skills = list(dict.fromkeys(s.strip() for s in node.skills if s and s.strip()))
         if available_skills is not None:
