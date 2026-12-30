@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import shutil
 import time
 from typing import Any, AsyncIterator, Callable, Literal, Optional
 from uuid import uuid4
@@ -17,11 +18,12 @@ from langchain_core.messages import (
     ToolMessage,
 )
 
-from lucid.config import AppSettings
+from lucid.config import AppSettings, WorkspacePaths
 from lucid.core import ApprovalStore, DAGOrchestrator, DAGRunStore, PromptBuilder
 from lucid.core.state import (
     estimate_messages_tokens,
     fold_old_tool_messages,
+    sanitize_dangling_tool_calls,
     split_into_turns,
     trim_context_messages,
 )
@@ -101,6 +103,7 @@ class ChatService:
         llm_resolver: Optional[Callable[[], BaseChatModel]] = None,
         prompt_builder: Optional[PromptBuilder] = None,
         settings: Optional[AppSettings] = None,
+        paths: Optional[WorkspacePaths] = None,
     ) -> None:
         self._graph = graph
         self._session_store = session_store
@@ -115,6 +118,7 @@ class ChatService:
         self._llm_resolver = llm_resolver
         self._prompt_builder = prompt_builder
         self._settings = settings
+        self._paths = paths
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     # ---------- 会话 CRUD ----------
@@ -163,6 +167,41 @@ class ChatService:
             await self._approval_store.delete_by_session(session_id)
         if self._checkpointer is not None and hasattr(self._checkpointer, "adelete_thread"):
             await self._checkpointer.adelete_thread(session_id)
+        # F5: 同步清理该会话的磁盘上传附件目录（防残留敏感文件）
+        if self._paths is not None:
+            safe_sid = "".join(ch if ch.isalnum() or ch in ("-", "_", ".") else "_" for ch in session_id).strip("._")[:64]
+            if safe_sid:
+                upload_dir = (self._paths.uploads_dir / safe_sid).resolve()
+                if upload_dir.is_relative_to(self._paths.uploads_dir.resolve()) and upload_dir.is_dir():
+                    shutil.rmtree(upload_dir, ignore_errors=True)
+
+    async def repair_interrupted_checkpoint(self, session_id: str) -> int:
+        """B1: 若任务在工具执行阶段被取消或超时，为尾部悬空 AIMessage(tool_calls) 补齐占位 ToolMessage。"""
+        if not hasattr(self._graph, "aget_state") or not hasattr(self._graph, "aupdate_state"):
+            return 0
+        snapshot = await self._graph.aget_state({"configurable": {"thread_id": session_id}})
+        if snapshot is None or not getattr(snapshot, "values", None):
+            return 0
+        raw_messages: list[BaseMessage] = list(snapshot.values.get("messages", []) or [])
+        if not raw_messages:
+            return 0
+        # 仅在消息尾部存在未配对的 AIMessage(tool_calls) 时追加补齐（避免插入中间错序）
+        last_ai_idx = len(raw_messages) - 1
+        while last_ai_idx >= 0 and isinstance(raw_messages[last_ai_idx], ToolMessage):
+            last_ai_idx -= 1
+        if last_ai_idx < 0 or not isinstance(raw_messages[last_ai_idx], AIMessage):
+            return 0
+        tail_slice = raw_messages[last_ai_idx:]
+        _, synthesized = sanitize_dangling_tool_calls(tail_slice)
+        if not synthesized:
+            return 0
+        await self._graph.aupdate_state(
+            {"configurable": {"thread_id": session_id}},
+            {"messages": synthesized},
+            as_node="tools",
+        )
+        logger.info("Repaired %d dangling tool_call(s) on session=%s", len(synthesized), session_id)
+        return len(synthesized)
 
     # ---------- 历史消息与透明事件回放 ----------
 
@@ -366,12 +405,14 @@ class ChatService:
         content: str,
         *,
         execution_mode: Literal["auto", "direct", "dag"] = "auto",
+        run_id: Optional[str] = None,
+        steer_notes: Optional[list[str]] = None,
     ) -> AsyncIterator[dict[str, Any]]:
         session = await self.get_session(session_id)
-        run_id = f"run_{uuid4().hex[:12]}"
+        resolved_run_id = run_id or f"run_{uuid4().hex[:12]}"
         recorder = RunEventRecorder(
             session_id=session_id,
-            run_id=run_id,
+            run_id=resolved_run_id,
             event_bus=self._event_bus,
             audit_store=self._audit_store,
         )
@@ -380,23 +421,31 @@ class ChatService:
             reply, dag_run_id, pending_approvals = await self._execute_direct_dag(
                 session=session,
                 content=content,
-                run_id=run_id,
+                run_id=resolved_run_id,
                 recorder=recorder,
+                steer_notes=steer_notes,
             )
             if reply:
-                yield {"type": "token", "run_id": run_id, "delta": reply}
-            done_f: dict[str, Any] = {"type": "done", "run_id": run_id, "reply": reply, "dag_run_id": dag_run_id}
+                yield {"type": "token", "run_id": resolved_run_id, "delta": reply}
+            done_f: dict[str, Any] = {
+                "type": "done",
+                "run_id": resolved_run_id,
+                "reply": reply,
+                "dag_run_id": dag_run_id,
+            }
             if pending_approvals:
                 done_f["pending_approvals"] = pending_approvals
             yield done_f
             return
 
         turn_context: dict[str, Any] = {}
+        if steer_notes is not None:
+            turn_context["steer_notes"] = steer_notes
         dag_run_ids: list[str] = []
         configurable: dict[str, Any] = {
             "thread_id": session_id,
             "display_session_id": session_id,
-            "run_id": run_id,
+            "run_id": resolved_run_id,
             "persona": session.persona,
             "recorder": recorder,
             "pinned_tools": set(),
@@ -426,7 +475,7 @@ class ChatService:
                     delta = _extract_text(message_chunk.content)
                     if delta:
                         streamed_chunks.append(delta)
-                        yield {"type": "token", "run_id": run_id, "delta": delta}
+                        yield {"type": "token", "run_id": resolved_run_id, "delta": delta}
             elif mode == "updates" and isinstance(chunk, dict):
                 agent_update = chunk.get("agent")
                 if isinstance(agent_update, dict):
@@ -437,7 +486,7 @@ class ChatService:
 
         final_reply = "".join(streamed_chunks) or last_full_reply
         if not streamed_chunks and final_reply:
-            yield {"type": "token", "run_id": run_id, "delta": final_reply}
+            yield {"type": "token", "run_id": resolved_run_id, "delta": final_reply}
 
         snapshot = await self._graph.aget_state({"configurable": {"thread_id": session_id}})
         after_messages = (
@@ -447,17 +496,114 @@ class ChatService:
         )
         new_dtos = await self._persist_turn_messages(
             session_id=session_id,
-            run_id=run_id,
+            run_id=resolved_run_id,
             before_ids=before_ids,
             after_messages=after_messages,
         )
         await self._auto_touch_session(session, content)
-        self._schedule_post_turn_maintenance(session_id=session_id, run_id=run_id, new_messages=new_dtos)
-        done_frame: dict[str, Any] = {"type": "done", "run_id": run_id, "reply": final_reply}
+        self._schedule_post_turn_maintenance(session_id=session_id, run_id=resolved_run_id, new_messages=new_dtos)
+        done_frame: dict[str, Any] = {"type": "done", "run_id": resolved_run_id, "reply": final_reply}
         resolved_dag_id = turn_context.get("dag_run_id") or (dag_run_ids[-1] if dag_run_ids else None)
         if resolved_dag_id:
             done_frame["dag_run_id"] = resolved_dag_id
         pending_approvals = list(dict.fromkeys(turn_context.get("pending_approvals") or []))
+        if pending_approvals:
+            done_frame["pending_approvals"] = pending_approvals
+        yield done_frame
+
+    async def resume_dag_run(
+        self,
+        *,
+        session_id: str,
+        run_id: str,
+        dag_run_id: str,
+        original_prompt: str,
+        steer_notes: Optional[list[str]] = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """从中断的持久化 DAG 断点恢复执行，复用全部已完成节点并由主管家汇总最终回复。"""
+        session = await self.get_session(session_id)
+        if self._dag_orchestrator is None:
+            raise ValueError("当前未启用动态 DAG 编排器，无法从 DAG 断点恢复")
+
+        recorder = RunEventRecorder(
+            session_id=session_id,
+            run_id=run_id,
+            event_bus=self._event_bus,
+            audit_store=self._audit_store,
+        )
+        record = await self._dag_orchestrator.resume_interrupted_dag(
+            dag_run_id=dag_run_id,
+            recorder=recorder,
+            steer_notes=steer_notes,
+        )
+        if record is None:
+            raise ValueError(f"未找到可恢复的 DAG 运行记录：{dag_run_id}")
+
+        pending_approvals = [
+            n.pending_approval_id for n in record.nodes.values() if n.pending_approval_id
+        ]
+        reply = record.final_summary
+        if self._llm_resolver is not None:
+            sys_text = (
+                self._prompt_builder.build_system_prompt(persona_name=session.persona)
+                if self._prompt_builder is not None
+                else "你是 Lucid，请以清晰、克制的管家风格汇总以下断点续跑完成后的多 Agent 执行结论。"
+            )
+            steer_extra = ""
+            if steer_notes:
+                steer_extra = "\n\n用户中途补充指令：\n" + "\n".join(f"- {s}" for s in steer_notes if s.strip())
+            agg_msgs: list[BaseMessage] = [
+                SystemMessage(content=sys_text),
+                HumanMessage(
+                    content=(
+                        f"用户原始请求：{original_prompt}{steer_extra}\n\n"
+                        f"以下为从断点恢复并执行完毕的动态 DAG 黑板汇总结果，请整合成清晰的最终回复：\n\n"
+                        f"{record.final_summary}"
+                    )
+                ),
+            ]
+            t0 = time.perf_counter()
+            resp = await self._llm_resolver().ainvoke(agg_msgs)
+            dur_ms = int((time.perf_counter() - t0) * 1000)
+            candidate = _extract_text(resp.content).strip() if isinstance(resp, AIMessage) else _extract_text(resp).strip()
+            if candidate:
+                reply = candidate
+            await recorder.emit(
+                event_type=EventType.AI_MESSAGE,
+                summary=f"生成断点续跑汇总回复（{len(reply)} 字）",
+                duration_ms=dur_ms,
+                payload={"content": reply, "dag_run_id": record.dag_run_id},
+            )
+
+        if reply:
+            yield {"type": "token", "run_id": run_id, "delta": reply}
+
+        # B8: 补齐崩溃前尚未落盘的用户提问，并同步 Checkpoint 与后置维护，保证续跑上下文一致
+        new_dtos: list[ChatMessageDTO] = []
+        if self._message_store is not None:
+            existing_msgs = await self._message_store.list_by_session(session.session_id)
+            has_human_for_run = any(m.role == "human" and m.run_id == run_id for m in existing_msgs)
+            if not has_human_for_run and original_prompt.strip():
+                new_dtos.append(ChatMessageDTO(role="human", content=original_prompt, run_id=run_id))
+            new_dtos.append(ChatMessageDTO(role="ai", content=reply, run_id=run_id))
+            await self._message_store.append_many(session.session_id, new_dtos, run_id=run_id)
+        if hasattr(self._graph, "aupdate_state"):
+            try:
+                await self._graph.aupdate_state(
+                    {"configurable": {"thread_id": session.session_id}},
+                    {"messages": [HumanMessage(content=original_prompt), AIMessage(content=reply)]},
+                    as_node="agent",
+                )
+            except Exception:
+                logger.debug("跳过断点续跑 DAG 的 Checkpoint 状态同步", exc_info=True)
+        await self._auto_touch_session(session, original_prompt)
+        self._schedule_post_turn_maintenance(session_id=session.session_id, run_id=run_id, new_messages=new_dtos)
+        done_frame: dict[str, Any] = {
+            "type": "done",
+            "run_id": run_id,
+            "reply": reply,
+            "dag_run_id": record.dag_run_id,
+        }
         if pending_approvals:
             done_frame["pending_approvals"] = pending_approvals
         yield done_frame
@@ -471,6 +617,7 @@ class ChatService:
         recorder: RunEventRecorder,
         memory_scope: Optional[str] = None,
         sync_checkpoint: bool = True,
+        steer_notes: Optional[list[str]] = None,
     ) -> tuple[str, str, list[str]]:
         """显式 execution_mode='dag' 直通路径：前置召回 → 动态 DAG 执行 → 主管家 Aggregator 汇总。"""
         assert self._dag_orchestrator is not None
@@ -500,6 +647,7 @@ class ChatService:
             recorder=recorder,
             recalled_memory=recalled_block,
             memory_scope=memory_scope,
+            steer_notes=steer_notes,
         )
         pending_approvals = [
             n.pending_approval_id for n in record.nodes.values() if n.pending_approval_id
@@ -516,11 +664,18 @@ class ChatService:
                 if self._prompt_builder is not None
                 else "你是 Lucid，请以清晰、克制的管家风格汇总以下多 Agent 执行结论。"
             )
+            steer_extra = ""
+            if steer_notes:
+                cleaned_steers = [s.strip() for s in steer_notes if s and s.strip()]
+                if cleaned_steers:
+                    steer_extra = "\n\n【用户在运行中途追加的补充/纠偏指令（务必优先遵守）】\n" + "\n".join(
+                        f"- {s}" for s in cleaned_steers
+                    )
             agg_msgs: list[BaseMessage] = [
                 SystemMessage(content=sys_text),
                 HumanMessage(
                     content=(
-                        f"用户原始请求：{content}\n\n"
+                        f"用户原始请求：{content}{steer_extra}\n\n"
                         f"以下是动态 DAG 多 Agent 并发执行得到的黑板汇总报告，请为用户整合成最终清晰回复"
                         f"（若有节点处于 waiting_approval，请醒目告知审批 ID 与待确认事项）：\n\n"
                         f"{record.final_summary}"

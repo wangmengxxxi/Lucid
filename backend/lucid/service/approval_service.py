@@ -23,6 +23,7 @@ from lucid.schemas import (
     ApprovalStatus,
     ChatMessageDTO,
     EventType,
+    RunStatus,
 )
 
 logger = logging.getLogger("lucid.service.approval")
@@ -60,6 +61,7 @@ class ApprovalService:
         memory_service: Optional[Any] = None,
         dag_orchestrator: Optional[Any] = None,
         graph: Optional[Any] = None,
+        run_store: Optional[Any] = None,
         notifier: Optional[DesktopNotifier] = None,
         artifact_offload_chars: int = 3000,
     ) -> None:
@@ -71,6 +73,7 @@ class ApprovalService:
         self._memory_service = memory_service
         self._dag_orchestrator = dag_orchestrator
         self._graph = graph
+        self._run_store = run_store
         self._notifier = notifier
         self._artifact_offload_chars = artifact_offload_chars
 
@@ -123,6 +126,10 @@ class ApprovalService:
         # ---------- 分支 1：用户拒绝 ----------
         if decision == ApprovalDecision.REJECT:
             reason = note.strip() or "用户拒绝执行该高风险操作"
+            # H5: 先原子抢占审批单，再写终态，避免与并发批准竞争
+            claimed = await self._store.claim_pending(approval_id)
+            if claimed is None:
+                raise ValueError(f"审批单 `{approval_id}` 正在处理或已裁决，不可重复操作。")
             updated = await self._store.update_resolution(
                 approval_id,
                 status=ApprovalStatus.REJECTED,
@@ -130,7 +137,8 @@ class ApprovalService:
                 execution_status="skipped",
                 execution_result=reason,
             )
-            assert updated is not None
+            if updated is None:
+                raise ValueError(f"审批单 `{approval_id}` 已失效或不可重复裁决。")
             await recorder.emit(
                 event_type=EventType.APPROVAL_RESOLVED,
                 node_id=approval.node_id,
@@ -174,6 +182,11 @@ class ApprovalService:
         else:
             final_args = self._validate_tool_args(desc, approval.original_args)
             target_status = ApprovalStatus.APPROVED
+
+        # H5: 参数校验通过后，先通过数据库原子抢占审批单，彻底杜绝并发双击/重放导致高危副作用重复执行
+        claimed = await self._store.claim_pending(approval_id)
+        if claimed is None:
+            raise ValueError(f"审批单 `{approval_id}` 正在执行或已完成裁决，不可重复放行。")
 
         await recorder.emit(
             event_type=EventType.APPROVAL_RESOLVED,
@@ -349,6 +362,32 @@ class ApprovalService:
                 )
             except Exception:
                 logger.debug("审批结果同步至 Checkpoint 跳过 session_id=%s", approval.session_id, exc_info=True)
+
+        # B8: 同步更新关联的 lucid_runs 状态，避免审批完成后运行记录永久滞留在 waiting_approval
+        if self._run_store is not None:
+            target_run_id = approval.parent_run_id or approval.run_id
+            try:
+                run_rec = await self._run_store.get(target_run_id)
+                if run_rec is not None and run_rec.status == RunStatus.WAITING_APPROVAL:
+                    remaining = [aid for aid in run_rec.pending_approvals if aid != approval.approval_id]
+                    run_rec.pending_approvals = remaining
+                    if not remaining:
+                        run_rec.status = (
+                            RunStatus.WAITING_APPROVAL
+                            if dag_status == "waiting_approval"
+                            else RunStatus.COMPLETED
+                        )
+                        run_rec.completed_at = datetime.now(timezone.utc)
+                        run_rec.progress_summary = (
+                            "审批操作已放行并完成"
+                            if approved
+                            else "审批操作已处理完毕"
+                        )
+                    else:
+                        run_rec.progress_summary = f"还有 {len(remaining)} 项敏感操作等待确认"
+                    await self._run_store.save(run_rec)
+            except Exception:
+                logger.debug("同步审批结果至 RunStore 跳过 run_id=%s", target_run_id, exc_info=True)
 
         return dag_status
 
