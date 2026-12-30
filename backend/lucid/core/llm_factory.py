@@ -50,3 +50,30 @@ def create_chat_model(settings: AppSettings) -> BaseChatModel:
         kwargs["base_url"] = base_url
 
     return ChatOpenAI(**kwargs)
+
+
+def create_memory_chat_model(settings: AppSettings) -> BaseChatModel:
+    """按配置创建用于滚动摘要与后台记忆提炼的轻量非流式模型（未单独配置时复用主模型）。"""
+    provider = (settings.memory_llm_provider or settings.llm_provider).strip().lower()
+    model = (settings.memory_llm_model or settings.llm_model).strip()
+    api_key = (settings.memory_llm_api_key or settings.llm_api_key).strip()
+    base_url = (
+        settings.memory_llm_base_url.strip()
+        or _PROVIDER_DEFAULT_BASE_URLS.get(provider, "")
+        or settings.llm_base_url.strip()
+    )
+
+    if provider not in _OPENAI_COMPATIBLE_PROVIDERS:
+        raise ValueError(f"记忆模型暂不支持的提供商: {provider!r}")
+    if not api_key:
+        raise ValueError("尚未配置记忆模型或主模型的 API Key。")
+
+    kwargs: dict = {
+        "model": model,
+        "api_key": api_key,
+        "streaming": False,
+        "temperature": 0.1,
+    }
+    if base_url:
+        kwargs["base_url"] = base_url
+    return ChatOpenAI(**kwargs)

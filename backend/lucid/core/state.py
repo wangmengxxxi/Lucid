@@ -1,16 +1,21 @@
-"""Agent 状态定义与双阈值上下文裁剪（按完整回合 + 估算 Token 上限）。"""
+"""Agent 状态定义、原子回合切分、L1 工具输出视图折叠与双阈值上下文裁剪。"""
 
-from typing import Annotated, TypedDict
+import re
+from typing import Annotated, Any, Sequence, TypedDict
 
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph.message import add_messages
 
+_ARTIFACT_REF_RE = re.compile(r"artifact_id=(art_[a-zA-Z0-9_]+)")
 
-class AgentState(TypedDict):
-    """LangGraph 状态托盘。"""
+
+class AgentState(TypedDict, total=False):
+    """LangGraph 工作记忆状态托盘。"""
 
     messages: Annotated[list[BaseMessage], add_messages]
     summary: str
+    summary_struct: dict[str, Any]
+    recent_recall_ids: list[str]
 
 
 def estimate_text_tokens(text: str) -> int:
@@ -22,13 +27,115 @@ def estimate_text_tokens(text: str) -> int:
     return max(1, int(cjk_count * 0.75 + other_count / 4.0) + 1)
 
 
-def estimate_messages_tokens(messages: list[BaseMessage]) -> int:
+def estimate_messages_tokens(messages: Sequence[BaseMessage]) -> int:
     """估算整组消息列表的 Token 占用。"""
     total = 0
     for msg in messages:
         content = msg.content if isinstance(msg.content, str) else str(msg.content)
         total += estimate_text_tokens(content) + 6
     return total
+
+
+def split_into_turns(messages: Sequence[BaseMessage]) -> list[list[BaseMessage]]:
+    """按完整用户回合（HumanMessage → 后续 AI/Tool 消息）切分，确保绝不拆散 tool_calls 与 ToolMessage 配对。"""
+    non_system = [m for m in messages if not isinstance(m, SystemMessage)]
+    if not non_system:
+        return []
+
+    turns: list[list[BaseMessage]] = []
+    current_turn: list[BaseMessage] = []
+    for msg in non_system:
+        if isinstance(msg, HumanMessage):
+            if current_turn:
+                turns.append(current_turn)
+            current_turn = [msg]
+        else:
+            if current_turn:
+                current_turn.append(msg)
+            else:
+                current_turn = [msg]
+    if current_turn:
+        turns.append(current_turn)
+    return turns
+
+
+def fold_old_tool_messages(
+    messages: Sequence[BaseMessage],
+    *,
+    fold_after_turns: int = 2,
+    min_chars: int = 500,
+    fold_all_except_last_turn: bool = False,
+) -> tuple[list[BaseMessage], int, int]:
+    """L1 窗口微压缩（视图层无损折叠）：折叠较早回合中的冗长 ToolMessage 与旧 load_skill 正文。
+
+    特点：
+    - 仅构造用于本次 LLM 输入的视图副本，不修改 Checkpoint 中的原始消息对象；
+    - 严格保留 tool_call_id 与消息顺序，绝不破坏 API 要求的 tool_calls/ToolMessage 配对；
+    - 优先保留已归档的 artifact_id 句柄，模型需要时仍可调用 read_artifact / search_artifact 回查。
+
+    返回 (folded_messages, folded_count, saved_tokens)。
+    """
+    turns = split_into_turns(messages)
+    if not turns:
+        return [], 0, 0
+
+    total_turns = len(turns)
+    cutoff_idx = (total_turns - 1) if fold_all_except_last_turn else max(0, total_turns - max(1, fold_after_turns))
+
+    folded_out: list[BaseMessage] = []
+    folded_count = 0
+    saved_tokens = 0
+
+    for turn_idx, turn in enumerate(turns):
+        is_old_turn = turn_idx < cutoff_idx
+        for msg in turn:
+            if not is_old_turn or not isinstance(msg, ToolMessage):
+                folded_out.append(msg)
+                continue
+
+            text = msg.content if isinstance(msg.content, str) else str(msg.content)
+            if len(text) < min_chars:
+                folded_out.append(msg)
+                continue
+
+            tool_name = msg.name or "tool"
+            art_id = (msg.additional_kwargs or {}).get("artifact_id")
+            if not art_id:
+                match = _ARTIFACT_REF_RE.search(text)
+                if match:
+                    art_id = match.group(1)
+
+            if tool_name == "load_skill":
+                first_line = text.strip().splitlines()[0][:80] if text.strip() else "技能手册"
+                compact = f"[已折叠较早加载的技能手册：{first_line}（原长 {len(text)} 字；如需再次参考请重新调用 load_skill）]"
+            elif art_id:
+                head_snippet = " ".join(text[:140].split())
+                compact = (
+                    f"[已折叠历史工具输出：{tool_name}，原长 {len(text)} 字，"
+                    f"完整内容已归档引用 artifact_id={art_id}，摘要：{head_snippet}...]"
+                )
+            else:
+                head = " ".join(text[:160].split())
+                tail = " ".join(text[-80:].split())
+                compact = f"[已折叠历史工具输出：{tool_name}，原长 {len(text)} 字] {head} ... {tail}"
+
+            old_tokens = estimate_text_tokens(text)
+            new_tokens = estimate_text_tokens(compact)
+            if new_tokens < old_tokens:
+                folded_out.append(
+                    ToolMessage(
+                        content=compact,
+                        name=msg.name,
+                        tool_call_id=msg.tool_call_id,
+                        additional_kwargs=dict(msg.additional_kwargs or {}),
+                    )
+                )
+                folded_count += 1
+                saved_tokens += old_tokens - new_tokens
+            else:
+                folded_out.append(msg)
+
+    return folded_out, folded_count, saved_tokens
 
 
 def trim_context_messages(
@@ -50,21 +157,7 @@ def trim_context_messages(
     if not non_system:
         return [], []
 
-    turns: list[list[BaseMessage]] = []
-    current_turn: list[BaseMessage] = []
-    for msg in non_system:
-        if isinstance(msg, HumanMessage):
-            if current_turn:
-                turns.append(current_turn)
-            current_turn = [msg]
-        else:
-            if current_turn:
-                current_turn.append(msg)
-            else:
-                current_turn = [msg]
-    if current_turn:
-        turns.append(current_turn)
-
+    turns = split_into_turns(non_system)
     total_tokens = estimate_messages_tokens(non_system)
     if len(turns) < trigger_turns and total_tokens <= max_tokens:
         return list(non_system), []
