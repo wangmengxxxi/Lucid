@@ -2,6 +2,7 @@
 
 from .database import DatabaseManager, ensure_database_exists
 from .paths import WorkspacePaths
+from .security import is_host_allowed, is_origin_allowed, verify_api_token
 from .settings import AppSettings, get_settings
 
 __all__ = [
@@ -10,4 +11,7 @@ __all__ = [
     "WorkspacePaths",
     "ensure_database_exists",
     "get_settings",
+    "is_host_allowed",
+    "is_origin_allowed",
+    "verify_api_token",
 ]

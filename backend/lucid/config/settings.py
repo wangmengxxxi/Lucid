@@ -34,6 +34,14 @@ class AppSettings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = Field(
         default="INFO", description="日志级别"
     )
+    api_token: str = Field(
+        default="",
+        description="可选本地 API 访问令牌（配置后所有 REST 与 WebSocket 接口均强制校验 Bearer Token）",
+    )
+    mcp_allow_shell_commands: bool = Field(
+        default=False,
+        description="是否允许通过 MCP 配置直接拉起系统 Shell 解释器（默认关闭防命令注入）",
+    )
 
     # PostgreSQL 持久化配置
     database_url: str = Field(
@@ -107,14 +115,23 @@ class AppSettings(BaseSettings):
         default=True, description="是否在回合结束后自动执行 L2 异步摘要与后台记忆提炼"
     )
 
-    # Phase 4A：动态 DAG 多 Agent 编排护栏配置
-    dag_max_nodes: int = Field(default=8, ge=1, le=30, description="单次 DAG 规划允许的最大节点数")
-    dag_max_depth: int = Field(default=4, ge=1, le=10, description="单次 DAG 允许的最大拓扑深度")
+    # Phase 4A + 5B：动态 DAG 与后台长任务弹性护栏配置
+    dag_max_nodes: int = Field(default=12, ge=1, le=30, description="单次 DAG 规划允许的最大节点数")
+    dag_max_depth: int = Field(default=6, ge=1, le=10, description="单次 DAG 允许的最大拓扑深度")
     dag_max_concurrency: int = Field(default=3, ge=1, le=10, description="DAG 子 Agent 最大并行执行数")
-    dag_max_replans: int = Field(default=2, ge=0, le=5, description="单次 DAG 最多允许的局部 Replan 次数")
-    dag_node_max_steps: int = Field(default=6, ge=1, le=20, description="单个子 Agent 节点最大 ReAct 轮数")
-    dag_node_timeout_sec: int = Field(default=90, ge=5, le=600, description="单个子 Agent 节点超时时间（秒）")
+    dag_max_replans: int = Field(default=3, ge=0, le=8, description="单次 DAG 最多允许的局部 Replan 次数")
+    dag_node_max_steps: int = Field(default=12, ge=1, le=30, description="单个子 Agent 节点最大 ReAct 轮数")
+    dag_node_timeout_sec: int = Field(default=180, ge=5, le=1800, description="单个子 Agent 节点超时时间（秒）")
     dag_max_skills_per_node: int = Field(default=2, ge=1, le=5, description="单个子 Agent 节点最多预装的 Skill 数量")
+    long_run_timeout_sec: int = Field(
+        default=1800, ge=30, le=7200, description="单个后台长任务总超时上限（秒，默认 30 分钟，最高 2 小时）"
+    )
+    long_run_heartbeat_sec: int = Field(
+        default=5, ge=1, le=60, description="后台长任务心跳持久化间隔（秒）"
+    )
+    long_run_notify_threshold_sec: int = Field(
+        default=25, ge=1, le=600, description="后台任务超过此秒数完成或失败时自动弹出桌面通知"
+    )
 
     # Phase 4B：HITL 风险审批门控、主动心跳调度器与桌面通知配置
     approval_expire_hours: int = Field(

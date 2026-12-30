@@ -297,6 +297,7 @@ class ScoredFact(BaseModel):
     score: float = Field(default=0.0, ge=0.0)
     reason: str = Field(default="")
     conflict_proposal: Optional[FactItem] = None
+    conflict_proposals: list[FactItem] = Field(default_factory=list)
 
 
 class ScoredEpisode(BaseModel):
@@ -405,3 +406,25 @@ class MemoryStatsDTO(BaseModel):
     pg_trgm_enabled: bool = False
     pgvector_enabled: bool = False
     embedding_enabled: bool = False
+
+
+class MemoryAuditFinding(BaseModel):
+    """单条记忆体检问题（过时快照 / 同义重复键 / 跨键或跨 L2 画像冲突）。"""
+
+    finding_id: str
+    kind: Literal["stale_snapshot", "duplicate_key", "cross_key_conflict", "profile_conflict"]
+    severity: Literal["high", "medium", "low"] = "medium"
+    title: str
+    detail: str
+    fact_ids: list[str] = Field(default_factory=list)
+    suggested_action: Literal["delete_fact", "review_conflict", "merge_or_delete"] = "review_conflict"
+    recommended_delete_id: Optional[str] = None
+
+
+class MemoryAuditReport(BaseModel):
+    """记忆健康度体检与冲突扫描报告。"""
+
+    checked_facts: int = 0
+    profile_chars: int = 0
+    findings: list[MemoryAuditFinding] = Field(default_factory=list)
+    summary: str = Field(default="")

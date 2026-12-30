@@ -53,6 +53,11 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         ON lucid_audit_events (run_id, step_index ASC)
     """,
     """
+    CREATE INDEX IF NOT EXISTS idx_lucid_audit_events_parent_run
+        ON lucid_audit_events (parent_run_id, created_at ASC)
+        WHERE parent_run_id IS NOT NULL
+    """,
+    """
     CREATE INDEX IF NOT EXISTS idx_lucid_audit_events_type
         ON lucid_audit_events (event_type)
     """,
@@ -293,6 +298,37 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE INDEX IF NOT EXISTS idx_lucid_tasks_due
         ON lucid_scheduled_tasks (enabled, next_run_at ASC)
+    """,
+    # Phase 5B: 后台长任务运行态持久化表（解耦 WebSocket、支持断线重连、运行中插话纠偏与重启断点续跑）
+    """
+    CREATE TABLE IF NOT EXISTS lucid_runs (
+        run_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        prompt TEXT NOT NULL,
+        execution_mode TEXT NOT NULL DEFAULT 'auto',
+        dag_run_id TEXT NULL,
+        progress_summary TEXT NOT NULL DEFAULT '',
+        partial_reply TEXT NOT NULL DEFAULT '',
+        final_reply TEXT NOT NULL DEFAULT '',
+        error_message TEXT NULL,
+        steer_notes_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        pending_approvals_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        duration_ms INTEGER NULL,
+        heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        started_at TIMESTAMPTZ NULL,
+        completed_at TIMESTAMPTZ NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_lucid_runs_session_created
+        ON lucid_runs (session_id, created_at DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_lucid_runs_status_updated
+        ON lucid_runs (status, updated_at DESC)
     """,
 )
 

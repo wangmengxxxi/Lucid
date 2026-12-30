@@ -59,6 +59,8 @@ from .memory import (
     FactStatus,
     FactUpdateRequest,
     FactUpsertResult,
+    MemoryAuditFinding,
+    MemoryAuditReport,
     MemoryRecallBundle,
     MemoryRevisionItem,
     MemorySearchResult,
@@ -70,6 +72,7 @@ from .memory import (
     StructuredSummary,
 )
 from .metrics import ToolMetricItem, ToolMetricsReport
+from .run import RunRecord, RunResumeRequest, RunStatus, RunSteerRequest, SteerNote
 from .skill import SkillDetail, SkillMeta, SkillUpdateRequest
 from .task import (
     MisfirePolicy,
@@ -124,6 +127,8 @@ __all__ = [
     "MCPServerToggleRequest",
     "MCPToolSummary",
     "MCPTransport",
+    "MemoryAuditFinding",
+    "MemoryAuditReport",
     "MemoryRecallBundle",
     "MemoryRecallItem",
     "MemoryRevisionItem",
@@ -137,6 +142,10 @@ __all__ = [
     "ProfileDTO",
     "ProfileUpdateRequest",
     "RiskLevel",
+    "RunRecord",
+    "RunResumeRequest",
+    "RunStatus",
+    "RunSteerRequest",
     "ScheduledTaskItem",
     "SchedulerTickReport",
     "ScoredEpisode",
@@ -146,6 +155,7 @@ __all__ = [
     "SkillDetail",
     "SkillMeta",
     "SkillUpdateRequest",
+    "SteerNote",
     "StructuredSummary",
     "SubagentResult",
     "SubagentTask",
