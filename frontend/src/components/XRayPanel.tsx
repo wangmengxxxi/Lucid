@@ -8,14 +8,10 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Code2,
   Copy,
   ExternalLink,
-  Eye,
   FileCode2,
   GitBranch,
-  Pin,
-  PinOff,
   RefreshCw,
   ScanEye,
   ShieldCheck,
@@ -37,8 +33,8 @@ import {
   getToneClasses,
   summarizeRunAudit,
 } from "../utils/format";
+import { ArtifactViewer } from "./ArtifactViewer";
 import { DagGraphView } from "./DagGraphView";
-import { MarkdownContent } from "./MarkdownContent";
 
 const FACT_CATEGORY_CN: Record<string, string> = {
   rule: "规则约定",
@@ -48,26 +44,6 @@ const FACT_CATEGORY_CN: Record<string, string> = {
   preference: "个人偏好",
   other: "事实",
 };
-
-/** 剥离后端 read_artifact 返回的 `   1 | ` 行号前缀，还原纯净文本用于 Markdown 排版渲染 */
-function stripArtifactLineNumbers(raw: string): string {
-  return raw
-    .split("\n")
-    .map((line) => line.replace(/^\s*\d+\s*\|\s?/, ""))
-    .join("\n");
-}
-
-/** 判断 Artifact 是否适合默认走 Markdown 排版预览（代码类文件默认源码，文档/简报默认预览） */
-function shouldDefaultMarkdownPreview(meta: ArtifactMeta, cleanText: string): boolean {
-  const titleLower = (meta.title || "").toLowerCase();
-  if (/\.(py|ts|tsx|js|jsx|json|yaml|yml|toml|sql|sh|ps1|css|html|xml|go|rs|java|c|cpp|h)$/.test(titleLower)) {
-    return false;
-  }
-  if (meta.source_tool === "dag_subagent" || titleLower.includes(".md") || titleLower.includes("输出") || titleLower.includes("简报")) {
-    return true;
-  }
-  return /(^#{1,3}\s|\*\*[^*]+\*\*|^\|.+\|$)/m.test(cleanText);
-}
 
 /** 解析召回记忆所属层级（L2 画像 / L3 精确事实 / L4 情景记忆）与中文子分类 */
 function classifyRecalledMemory(item: MemoryRecallItem): {
@@ -161,7 +137,6 @@ export const XRayPanel: React.FC = () => {
   const [loadingArtifactList, setLoadingArtifactList] = useState(false);
   const [artifactData, setArtifactData] = useState<ArtifactReadResult | null>(null);
   const [loadingArtifact, setLoadingArtifact] = useState(false);
-  const [artifactViewMode, setArtifactViewMode] = useState<"preview" | "source">("preview");
 
   // 拉取当前会话的全部大引用证据列表，让「证据」页签随时可直接挑选浏览
   useEffect(() => {
@@ -185,7 +160,10 @@ export const XRayPanel: React.FC = () => {
   }, [currentSessionId, events.length, inspectorTab]);
 
   const runScopedEvents = useMemo(
-    () => (selectedRunId ? events.filter((e) => e.run_id === selectedRunId) : events),
+    () =>
+      selectedRunId
+        ? events.filter((e) => e.run_id === selectedRunId || e.parent_run_id === selectedRunId)
+        : events,
     [events, selectedRunId]
   );
 
@@ -228,12 +206,10 @@ export const XRayPanel: React.FC = () => {
     let active = true;
     setLoadingArtifact(true);
     lucidApi
-      .readArtifact(effectiveArtifactId, 1, 300)
+      .readArtifact(effectiveArtifactId, 1, 500, 50000)
       .then((res) => {
         if (!active) return;
         setArtifactData(res);
-        const clean = stripArtifactLineNumbers(res.content);
-        setArtifactViewMode(shouldDefaultMarkdownPreview(res.meta, clean) ? "preview" : "source");
       })
       .catch((err) => {
         if (active) {
@@ -800,89 +776,13 @@ export const XRayPanel: React.FC = () => {
                 <span>正在加载证据内容…</span>
               </div>
             ) : artifactData ? (
-              <div className="space-y-2.5">
-                <div className="rounded-2xl liquid-pill p-3 space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
-                        {artifactData.meta.title || artifactData.meta.artifact_id}
-                      </div>
-                      <div className="text-[11px] font-mono text-[var(--text-tertiary)]">
-                        共 {artifactData.total_lines} 行 · {artifactData.meta.char_count} 字
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleTogglePin()}
-                      className={`shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer ${
-                        artifactData.meta.pinned
-                          ? "bg-[var(--accent)] text-[var(--accent-fg)]"
-                          : "bg-[var(--accent-soft)] text-[var(--text-secondary)]"
-                      }`}
-                    >
-                      {artifactData.meta.pinned ? (
-                        <>
-                          <PinOff className="w-3 h-3" />
-                          <span>已置顶</span>
-                        </>
-                      ) : (
-                        <>
-                          <Pin className="w-3 h-3" />
-                          <span>置顶</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-
-                  {/* 预览 / 源码切换 */}
-                  <div className="flex items-center justify-between pt-1 border-t border-[var(--divider)]">
-                    <div className="inline-flex p-0.5 rounded-full bg-[var(--accent-soft)] border border-[var(--divider)]">
-                      <button
-                        type="button"
-                        onClick={() => setArtifactViewMode("preview")}
-                        className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer transition-colors ${
-                          artifactViewMode === "preview"
-                            ? "bg-[var(--accent)] text-[var(--accent-fg)]"
-                            : "text-[var(--text-secondary)]"
-                        }`}
-                      >
-                        <Eye className="w-3 h-3" />
-                        <span>排版预览</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setArtifactViewMode("source")}
-                        className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer transition-colors ${
-                          artifactViewMode === "source"
-                            ? "bg-[var(--accent)] text-[var(--accent-fg)]"
-                            : "text-[var(--text-secondary)]"
-                        }`}
-                      >
-                        <Code2 className="w-3 h-3" />
-                        <span>原文源码</span>
-                      </button>
-                    </div>
-                    <span className="font-mono text-[10px] text-[var(--text-tertiary)]">
-                      {artifactData.meta.artifact_id}
-                    </span>
-                  </div>
-                </div>
-
-                {artifactViewMode === "preview" ? (
-                  <div className="rounded-2xl liquid-pill p-3.5 max-h-[520px] overflow-y-auto text-[13px]">
-                    <MarkdownContent
-                      content={stripArtifactLineNumbers(artifactData.content)}
-                      onArtifactClick={inspectArtifact}
-                    />
-                  </div>
-                ) : (
-                  <div className="rounded-2xl bg-[var(--code-bg)] border border-[var(--code-border)] overflow-x-auto max-h-[520px]">
-                    <pre className="m-0 p-3 font-mono text-[11.5px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap break-all">
-                      {artifactData.content}
-                    </pre>
-                  </div>
-                )}
-              </div>
+              <ArtifactViewer
+                artifact={artifactData}
+                onTogglePin={() => void handleTogglePin()}
+                onArtifactClick={inspectArtifact}
+                onCopySuccess={() => pushToast("success", "已复制证据内容")}
+                maxBodyHeightClass="max-h-[520px]"
+              />
             ) : (
               <div className="py-12 text-center text-[12.5px] text-rose-500">
                 未能加载文件证据
