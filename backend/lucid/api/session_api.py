@@ -1,5 +1,7 @@
 """会话管理与历史消息查询接口。"""
 
+from typing import Literal, Optional
+
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from lucid.schemas import ApiResponse, ChatMessageDTO, SessionCreateRequest, SessionInfo
@@ -22,13 +24,14 @@ async def create_session(
     return ApiResponse.ok(info)
 
 
-@router.get("", response_model=ApiResponse[list[SessionInfo]], summary="列出所有会话")
+@router.get("", response_model=ApiResponse[list[SessionInfo]], summary="列出所有会话（支持按 chat/task 分区筛选）")
 async def list_sessions(
     request: Request,
+    session_type: Optional[Literal["chat", "task"]] = Query(default=None, description="可选分区过滤：chat / task"),
     limit: int = Query(default=100, ge=1, le=500),
 ) -> ApiResponse[list[SessionInfo]]:
     service = _get_chat_service(request)
-    sessions = await service.list_sessions(limit=limit)
+    sessions = await service.list_sessions(limit=limit, session_type=session_type)
     return ApiResponse.ok(sessions)
 
 

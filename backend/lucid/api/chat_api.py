@@ -17,7 +17,7 @@ router = APIRouter(tags=["Chat"])
 @router.post(
     "/sessions/{session_id}/chat",
     response_model=ApiResponse[ChatResponse],
-    summary="同步发送对话（方便 Swagger 直接调试）",
+    summary="同步发送对话（支持 auto / direct / dag 执行路由模式）",
 )
 async def chat_once(
     session_id: str,
@@ -26,7 +26,11 @@ async def chat_once(
 ) -> ApiResponse[ChatResponse]:
     service: ChatService = request.app.state.chat_service
     try:
-        result = await service.chat(session_id, body.content)
+        result = await service.chat(
+            session_id,
+            body.content,
+            execution_mode=body.execution_mode,
+        )
     except SessionNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -82,8 +86,14 @@ async def websocket_chat(websocket: WebSocket, session_id: str) -> None:
                     await safe_send({"type": "error", "message": "消息内容不能为空"})
                     continue
 
+                execution_mode = str(incoming.get("execution_mode", "auto")).strip().lower()
+                if execution_mode not in ("auto", "direct", "dag"):
+                    execution_mode = "auto"
+
                 try:
-                    async for frame in service.stream_chat(session_id, content):
+                    async for frame in service.stream_chat(
+                        session_id, content, execution_mode=execution_mode
+                    ):
                         if frame.get("type") == "done":
                             # 确保本轮所有透明事件都在 done 帧之前送达前端
                             await asyncio.sleep(0)

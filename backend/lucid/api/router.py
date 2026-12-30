@@ -2,13 +2,17 @@
 
 from fastapi import APIRouter
 
+from .approval_api import router as approval_router
 from .chat_api import router as chat_router
+from .dag_api import router as dag_router
 from .event_api import router as event_router
 from .health_api import router as health_router
 from .mcp_api import router as mcp_router
+from .memory_api import router as memory_router
 from .metrics_api import router as metrics_router
 from .session_api import router as session_router
 from .skill_api import router as skill_router
+from .task_api import router as task_router
 
 api_router = APIRouter(prefix="/api")
 
@@ -25,6 +29,12 @@ api_router.include_router(mcp_router)
 api_router.include_router(skill_router)
 api_router.include_router(metrics_router)
 
-# 后续阶段按讨论结果逐模块接入：
-# Phase 3: memory_api (四层记忆透明查看与编辑)
-# Phase 4: task_api (定时心跳管理), approval_api (高风险操作审批)
+# Phase 3: 四层长短期记忆、冲突裁决与大信息引用管理
+api_router.include_router(memory_router)
+
+# Phase 4A: 动态 DAG 多 Agent 编排轨迹与规划预览
+api_router.include_router(dag_router)
+
+# Phase 4B: HITL 风险分级审批门控与主动心跳定时调度
+api_router.include_router(approval_router)
+api_router.include_router(task_router)
