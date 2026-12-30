@@ -1,0 +1,524 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
+
+/* ==========================================================================
+   Lucid · Monochrome Liquid Glass Design System
+   Default: Porcelain Crystal Light  |  Toggle: Obsidian Monochrome Dark
+   ========================================================================== */
+
+:root {
+  --bg-canvas: #f5f5f7;
+  --bg-sheen-1: rgba(255, 255, 255, 0.92);
+  --bg-sheen-2: rgba(212, 214, 220, 0.34);
+  --bg-sheen-3: rgba(232, 234, 239, 0.42);
+
+  --glass-surface: rgba(255, 255, 255, 0.72);
+  --glass-surface-strong: rgba(255, 255, 255, 0.88);
+  --glass-surface-subtle: rgba(255, 255, 255, 0.56);
+  --glass-border: rgba(255, 255, 255, 0.95);
+  --glass-border-outer: rgba(15, 15, 18, 0.068);
+  --glass-inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.98), inset 0 -1px 0 rgba(15, 15, 18, 0.03);
+  --glass-shadow: 0 10px 30px -12px rgba(15, 15, 18, 0.08), 0 1px 4px -1px rgba(15, 15, 18, 0.04);
+  --glass-shadow-float: 0 22px 54px -16px rgba(15, 15, 18, 0.14), 0 4px 14px -4px rgba(15, 15, 18, 0.06);
+
+  --text-primary: #111114;
+  --text-secondary: #52525b;
+  --text-tertiary: #71717a;
+
+  /* 高反差黑白主色系统 */
+  --accent: #111114;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(17, 17, 20, 0.075);
+  --accent-hover: #27272a;
+  --accent-indigo: #3f3f46;
+
+  /* 极度克制的语义状态点色 */
+  --success: #16a34a;
+  --warning: #d97706;
+  --danger: #dc2626;
+
+  /* 用户消息气泡：磨砂墨黑极简质感 */
+  --bubble-user-bg: linear-gradient(180deg, #18181b 0%, #09090b 100%);
+  --bubble-user-text: #fafafa;
+
+  --code-bg: rgba(244, 244, 246, 0.92);
+  --code-border: rgba(15, 15, 18, 0.085);
+  --divider: rgba(15, 15, 18, 0.075);
+  --scrollbar-thumb: rgba(15, 15, 18, 0.15);
+}
+
+[data-theme="dark"] {
+  --bg-canvas: #09090b;
+  --bg-sheen-1: rgba(255, 255, 255, 0.055);
+  --bg-sheen-2: rgba(161, 161, 170, 0.065);
+  --bg-sheen-3: rgba(63, 63, 70, 0.12);
+
+  --glass-surface: rgba(24, 24, 27, 0.68);
+  --glass-surface-strong: rgba(30, 30, 34, 0.86);
+  --glass-surface-subtle: rgba(255, 255, 255, 0.045);
+  --glass-border: rgba(255, 255, 255, 0.11);
+  --glass-border-outer: rgba(0, 0, 0, 0.55);
+  --glass-inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.12), inset 0 -1px 0 rgba(255, 255, 255, 0.025);
+  --glass-shadow: 0 14px 36px -12px rgba(0, 0, 0, 0.55), 0 2px 8px -2px rgba(0, 0, 0, 0.35);
+  --glass-shadow-float: 0 26px 64px -16px rgba(0, 0, 0, 0.72), 0 6px 18px -4px rgba(0, 0, 0, 0.48);
+
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-tertiary: #71717a;
+
+  /* 暗色反转：月白主胶囊 + 墨黑文字 */
+  --accent: #f4f4f5;
+  --accent-fg: #09090b;
+  --accent-soft: rgba(244, 244, 245, 0.10);
+  --accent-hover: #ffffff;
+  --accent-indigo: #d4d4d8;
+
+  --success: #22c55e;
+  --warning: #f59e0b;
+  --danger: #ef4444;
+
+  --bubble-user-bg: linear-gradient(180deg, #f4f4f5 0%, #e4e4e7 100%);
+  --bubble-user-text: #09090b;
+
+  --code-bg: rgba(15, 15, 18, 0.90);
+  --code-border: rgba(255, 255, 255, 0.095);
+  --divider: rgba(255, 255, 255, 0.085);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.18);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC",
+    "Segoe UI", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  overflow: hidden;
+}
+
+/* 极简黑白柔光画布（克制的银雾漫反射 + 纸感景深，零杂色污染） */
+.lucid-ambient-bg {
+  position: relative;
+  background:
+    radial-gradient(64% 52% at 20% 0%, var(--bg-sheen-1) 0%, transparent 72%),
+    radial-gradient(50% 44% at 86% 12%, var(--bg-sheen-2) 0%, transparent 70%),
+    radial-gradient(56% 48% at 50% 100%, var(--bg-sheen-3) 0%, transparent 74%),
+    var(--bg-canvas);
+}
+
+/* 黑白液态玻璃材质体系 */
+.liquid-glass {
+  background: var(--glass-surface);
+  backdrop-filter: blur(32px) saturate(120%);
+  -webkit-backdrop-filter: blur(32px) saturate(120%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-inner-highlight), var(--glass-shadow), 0 0 0 0.5px var(--glass-border-outer);
+}
+
+.liquid-glass-strong {
+  background: var(--glass-surface-strong);
+  backdrop-filter: blur(42px) saturate(125%);
+  -webkit-backdrop-filter: blur(42px) saturate(125%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-inner-highlight), var(--glass-shadow-float), 0 0 0 0.5px var(--glass-border-outer);
+}
+
+.liquid-pill {
+  background: var(--glass-surface-subtle);
+  backdrop-filter: blur(22px) saturate(115%);
+  -webkit-backdrop-filter: blur(22px) saturate(115%);
+  border: 1px solid var(--glass-border);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 2px 8px -3px rgba(15, 15, 18, 0.06),
+    0 0 0 0.5px var(--glass-border-outer);
+}
+
+/* ==========================================================================
+   黑白质感 AI 思考与透明审计动效体系
+   ========================================================================== */
+
+/* 1. 液态水银 / 黑曜石呼吸光球 */
+@keyframes liquid-orb-spin {
+  0% {
+    transform: rotate(0deg) scale(1);
+    border-radius: 54% 46% 52% 48% / 47% 53% 47% 53%;
+  }
+  33% {
+    transform: rotate(120deg) scale(1.07);
+    border-radius: 44% 56% 46% 54% / 56% 44% 54% 46%;
+  }
+  66% {
+    transform: rotate(240deg) scale(0.95);
+    border-radius: 56% 44% 53% 47% / 45% 55% 47% 53%;
+  }
+  100% {
+    transform: rotate(360deg) scale(1);
+    border-radius: 54% 46% 52% 48% / 47% 53% 47% 53%;
+  }
+}
+
+.ai-liquid-orb {
+  position: relative;
+  background: conic-gradient(
+    from 0deg,
+    #18181b,
+    #52525b,
+    #d4d4d8,
+    #27272a,
+    #a1a1aa,
+    #18181b
+  );
+  animation: liquid-orb-spin 4.4s ease-in-out infinite;
+  box-shadow:
+    0 0 0 1px rgba(17, 17, 20, 0.14),
+    0 6px 18px -4px rgba(17, 17, 20, 0.34),
+    inset 0 1.5px 3px rgba(255, 255, 255, 0.65);
+}
+
+[data-theme="dark"] .ai-liquid-orb {
+  background: conic-gradient(
+    from 0deg,
+    #f4f4f5,
+    #a1a1aa,
+    #3f3f46,
+    #e4e4e7,
+    #71717a,
+    #f4f4f5
+  );
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.22),
+    0 0 22px rgba(244, 244, 245, 0.22),
+    inset 0 1.5px 3px rgba(255, 255, 255, 0.9);
+}
+
+/* 2. 银霜扫光思考文案 */
+@keyframes shimmer-text {
+  0% {
+    background-position: 220% center;
+  }
+  100% {
+    background-position: -220% center;
+  }
+}
+
+.ai-shimmer-text {
+  background: linear-gradient(
+    90deg,
+    var(--text-tertiary) 0%,
+    var(--text-tertiary) 32%,
+    var(--text-primary) 50%,
+    var(--text-tertiary) 68%,
+    var(--text-tertiary) 100%
+  );
+  background-size: 220% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: shimmer-text 2.2s linear infinite;
+}
+
+/* 3. 输入框 AI 运行态银墨呼吸边光 */
+@keyframes composer-glow {
+  0%,
+  100% {
+    box-shadow:
+      var(--glass-inner-highlight),
+      0 0 0 1.5px rgba(17, 17, 20, 0.20),
+      0 18px 46px -14px rgba(17, 17, 20, 0.16);
+  }
+  50% {
+    box-shadow:
+      var(--glass-inner-highlight),
+      0 0 0 2px rgba(17, 17, 20, 0.36),
+      0 22px 54px -14px rgba(17, 17, 20, 0.24);
+  }
+}
+
+@keyframes composer-glow-dark {
+  0%,
+  100% {
+    box-shadow:
+      var(--glass-inner-highlight),
+      0 0 0 1.5px rgba(244, 244, 245, 0.22),
+      0 20px 48px -14px rgba(0, 0, 0, 0.65);
+  }
+  50% {
+    box-shadow:
+      var(--glass-inner-highlight),
+      0 0 0 2px rgba(244, 244, 245, 0.44),
+      0 24px 56px -12px rgba(244, 244, 245, 0.12);
+  }
+}
+
+.composer-streaming-aura {
+  animation: composer-glow 2.2s ease-in-out infinite;
+}
+
+[data-theme="dark"] .composer-streaming-aura {
+  animation: composer-glow-dark 2.2s ease-in-out infinite;
+}
+
+/* 4. 实时透明审计雷达脉冲环 */
+@keyframes audit-ping {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.75;
+  }
+  70% {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+}
+
+.audit-live-ring {
+  position: relative;
+}
+
+.audit-live-ring::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border-radius: 9999px;
+  border: 1.5px solid var(--text-primary);
+  animation: audit-ping 1.6s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+/* 5. 流式输出精致呼吸光标 */
+@keyframes cursor-breathe {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+  50% {
+    opacity: 0.18;
+    transform: scaleY(0.84);
+  }
+}
+
+.ai-stream-cursor {
+  display: inline-block;
+  width: 6px;
+  height: 15px;
+  margin-left: 3px;
+  border-radius: 999px;
+  vertical-align: -2px;
+  background: var(--text-primary);
+  animation: cursor-breathe 0.85s ease-in-out infinite;
+}
+
+/* 6. DAG 并发连线单色流光脉冲 */
+@keyframes dag-edge-flow {
+  from {
+    stroke-dashoffset: 28;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.dag-edge-active {
+  stroke-dasharray: 6 6;
+  animation: dag-edge-flow 0.9s linear infinite;
+}
+
+/* 精致细滚动条 */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(113, 113, 122, 0.42);
+}
+
+/* Markdown 内容排版（黑白出版级阅读体验） */
+.lucid-markdown {
+  font-size: 15px;
+  line-height: 1.78;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.lucid-markdown > *:first-child {
+  margin-top: 0;
+}
+
+.lucid-markdown > *:last-child {
+  margin-bottom: 0;
+}
+
+.lucid-markdown h1,
+.lucid-markdown h2,
+.lucid-markdown h3 {
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  margin: 1.15em 0 0.5em;
+  line-height: 1.35;
+}
+
+.lucid-markdown h1 {
+  font-size: 1.24em;
+}
+.lucid-markdown h2 {
+  font-size: 1.12em;
+}
+.lucid-markdown h3 {
+  font-size: 1.02em;
+}
+
+.lucid-markdown p {
+  margin: 0.6em 0;
+}
+
+.lucid-markdown ul,
+.lucid-markdown ol {
+  margin: 0.55em 0;
+  padding-left: 1.35em;
+}
+
+.lucid-markdown li {
+  margin: 0.3em 0;
+}
+
+.lucid-markdown blockquote {
+  margin: 0.75em 0;
+  padding: 0.55em 0.95em;
+  border-left: 2.5px solid var(--text-primary);
+  background: var(--accent-soft);
+  border-radius: 0 12px 12px 0;
+  color: var(--text-secondary);
+}
+
+.lucid-markdown code:not(pre code) {
+  font-family: "SF Mono", "JetBrains Mono", Consolas, monospace;
+  font-size: 0.85em;
+  padding: 0.14em 0.45em;
+  border-radius: 6px;
+  background: var(--code-bg);
+  border: 1px solid var(--code-border);
+  color: var(--text-primary);
+}
+
+.lucid-markdown pre {
+  margin: 0.8em 0;
+  padding: 0.95em 1.05em;
+  border-radius: 14px;
+  background: var(--code-bg);
+  border: 1px solid var(--code-border);
+  overflow-x: auto;
+  font-family: "SF Mono", "JetBrains Mono", Consolas, monospace;
+  font-size: 12.8px;
+  line-height: 1.62;
+}
+
+.lucid-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.85em 0;
+  font-size: 13.5px;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--divider);
+}
+
+.lucid-markdown th,
+.lucid-markdown td {
+  padding: 0.55em 0.8em;
+  border-bottom: 1px solid var(--divider);
+  text-align: left;
+}
+
+.lucid-markdown th {
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+
+.lucid-markdown a {
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-decoration-color: var(--text-tertiary);
+  text-underline-offset: 3px;
+}
+
+.lucid-markdown a:hover {
+  text-decoration-color: var(--text-primary);
+}
+
+/* Highlight.js 克制黑白出版风语法高亮 */
+.hljs {
+  color: var(--text-primary);
+  background: transparent;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-title.class_ {
+  color: #18181b;
+  font-weight: 650;
+}
+.hljs-string,
+.hljs-attr {
+  color: #3f3f46;
+}
+.hljs-number,
+.hljs-built_in {
+  color: #27272a;
+  font-weight: 500;
+}
+.hljs-title.function_,
+.hljs-section {
+  color: #09090b;
+  font-weight: 600;
+}
+.hljs-comment,
+.hljs-quote {
+  color: #71717a;
+  font-style: italic;
+}
+
+[data-theme="dark"] .hljs-keyword,
+[data-theme="dark"] .hljs-selector-tag,
+[data-theme="dark"] .hljs-literal,
+[data-theme="dark"] .hljs-title.class_ {
+  color: #ffffff;
+  font-weight: 650;
+}
+[data-theme="dark"] .hljs-string,
+[data-theme="dark"] .hljs-attr {
+  color: #d4d4d8;
+}
+[data-theme="dark"] .hljs-number,
+[data-theme="dark"] .hljs-built_in {
+  color: #e4e4e7;
+}
+[data-theme="dark"] .hljs-title.function_,
+[data-theme="dark"] .hljs-section {
+  color: #fafafa;
+  font-weight: 600;
+}
+[data-theme="dark"] .hljs-comment,
+[data-theme="dark"] .hljs-quote {
+  color: #71717a;
+}
