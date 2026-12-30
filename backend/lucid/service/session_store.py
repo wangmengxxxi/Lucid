@@ -1,7 +1,7 @@
 """会话元数据仓储（PostgreSQL 实现 + 测试用内存实现）。"""
 
 from datetime import datetime, timezone
-from typing import Optional, Protocol
+from typing import Literal, Optional, Protocol
 from uuid import uuid4
 
 from psycopg_pool import AsyncConnectionPool
@@ -12,11 +12,24 @@ from lucid.schemas import SessionInfo
 class SessionStore(Protocol):
     """会话元数据仓储接口。"""
 
-    async def create(self, *, title: str = "新对话", persona: str = "default", session_id: Optional[str] = None) -> SessionInfo: ...
+    async def create(
+        self,
+        *,
+        title: str = "新对话",
+        persona: str = "default",
+        session_id: Optional[str] = None,
+        session_type: Literal["chat", "task"] = "chat",
+        task_id: Optional[str] = None,
+    ) -> SessionInfo: ...
 
     async def get(self, session_id: str) -> Optional[SessionInfo]: ...
 
-    async def list_all(self, *, limit: int = 100) -> list[SessionInfo]: ...
+    async def list_all(
+        self,
+        *,
+        limit: int = 100,
+        session_type: Optional[Literal["chat", "task"]] = None,
+    ) -> list[SessionInfo]: ...
 
     async def touch(self, session_id: str, *, new_title: Optional[str] = None) -> Optional[SessionInfo]: ...
 
@@ -35,22 +48,24 @@ class PostgresSessionStore:
         title: str = "新对话",
         persona: str = "default",
         session_id: Optional[str] = None,
+        session_type: Literal["chat", "task"] = "chat",
+        task_id: Optional[str] = None,
     ) -> SessionInfo:
         sid = session_id or f"sess_{uuid4().hex[:12]}"
         now = datetime.now(timezone.utc)
         sql = """
-            INSERT INTO lucid_sessions (session_id, title, persona, created_at, updated_at)
-            VALUES (%s, %s, %s, %s, %s)
-            RETURNING session_id, title, persona, created_at, updated_at
+            INSERT INTO lucid_sessions (session_id, title, persona, session_type, task_id, created_at, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            RETURNING session_id, title, persona, session_type, task_id, created_at, updated_at
         """
         async with self._pool.connection() as conn:
-            cur = await conn.execute(sql, (sid, title, persona, now, now))
+            cur = await conn.execute(sql, (sid, title, persona, session_type, task_id, now, now))
             row = await cur.fetchone()
         return self._row_to_session(row)
 
     async def get(self, session_id: str) -> Optional[SessionInfo]:
         sql = """
-            SELECT session_id, title, persona, created_at, updated_at
+            SELECT session_id, title, persona, session_type, task_id, created_at, updated_at
             FROM lucid_sessions
             WHERE session_id = %s
         """
@@ -59,16 +74,35 @@ class PostgresSessionStore:
             row = await cur.fetchone()
         return self._row_to_session(row) if row else None
 
-    async def list_all(self, *, limit: int = 100) -> list[SessionInfo]:
+    async def list_all(
+        self,
+        *,
+        limit: int = 100,
+        session_type: Optional[Literal["chat", "task"]] = None,
+    ) -> list[SessionInfo]:
         capped = max(1, min(limit, 500))
-        sql = """
-            SELECT session_id, title, persona, created_at, updated_at
-            FROM lucid_sessions
-            ORDER BY updated_at DESC
-            LIMIT %s
-        """
         async with self._pool.connection() as conn:
-            cur = await conn.execute(sql, (capped,))
+            if session_type is not None:
+                cur = await conn.execute(
+                    """
+                    SELECT session_id, title, persona, session_type, task_id, created_at, updated_at
+                    FROM lucid_sessions
+                    WHERE session_type = %s
+                    ORDER BY updated_at DESC
+                    LIMIT %s
+                    """,
+                    (session_type, capped),
+                )
+            else:
+                cur = await conn.execute(
+                    """
+                    SELECT session_id, title, persona, session_type, task_id, created_at, updated_at
+                    FROM lucid_sessions
+                    ORDER BY updated_at DESC
+                    LIMIT %s
+                    """,
+                    (capped,),
+                )
             rows = await cur.fetchall()
         return [self._row_to_session(row) for row in rows]
 
@@ -79,7 +113,7 @@ class PostgresSessionStore:
                 UPDATE lucid_sessions
                 SET updated_at = %s, title = %s
                 WHERE session_id = %s
-                RETURNING session_id, title, persona, created_at, updated_at
+                RETURNING session_id, title, persona, session_type, task_id, created_at, updated_at
             """
             params = (now, new_title, session_id)
         else:
@@ -87,7 +121,7 @@ class PostgresSessionStore:
                 UPDATE lucid_sessions
                 SET updated_at = %s
                 WHERE session_id = %s
-                RETURNING session_id, title, persona, created_at, updated_at
+                RETURNING session_id, title, persona, session_type, task_id, created_at, updated_at
             """
             params = (now, session_id)
 
@@ -108,6 +142,8 @@ class PostgresSessionStore:
             session_id=row["session_id"],
             title=row["title"],
             persona=row["persona"],
+            session_type=row.get("session_type") or "chat",
+            task_id=row.get("task_id"),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -125,6 +161,8 @@ class InMemorySessionStore:
         title: str = "新对话",
         persona: str = "default",
         session_id: Optional[str] = None,
+        session_type: Literal["chat", "task"] = "chat",
+        task_id: Optional[str] = None,
     ) -> SessionInfo:
         sid = session_id or f"sess_{uuid4().hex[:12]}"
         now = datetime.now(timezone.utc)
@@ -132,6 +170,8 @@ class InMemorySessionStore:
             session_id=sid,
             title=title,
             persona=persona,
+            session_type=session_type,
+            task_id=task_id,
             created_at=now,
             updated_at=now,
         )
@@ -141,8 +181,18 @@ class InMemorySessionStore:
     async def get(self, session_id: str) -> Optional[SessionInfo]:
         return self._sessions.get(session_id)
 
-    async def list_all(self, *, limit: int = 100) -> list[SessionInfo]:
-        items = sorted(self._sessions.values(), key=lambda s: s.updated_at, reverse=True)
+    async def list_all(
+        self,
+        *,
+        limit: int = 100,
+        session_type: Optional[Literal["chat", "task"]] = None,
+    ) -> list[SessionInfo]:
+        items = [
+            s
+            for s in self._sessions.values()
+            if session_type is None or s.session_type == session_type
+        ]
+        items.sort(key=lambda s: s.updated_at, reverse=True)
         return items[: max(1, min(limit, 500))]
 
     async def touch(self, session_id: str, *, new_title: Optional[str] = None) -> Optional[SessionInfo]:

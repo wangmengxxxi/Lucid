@@ -1,4 +1,4 @@
-"""Lucid 核心 LangGraph 主管家状态图（支持动态 MCP 聚合、工具路由与单轮多工具并发执行）。"""
+"""Lucid 核心 LangGraph 主管家状态图（支持四层记忆自动召回、L0 Artifact 归档、L1 折叠、L3 兜底压缩、MCP 聚合与并发工具执行）。"""
 
 import asyncio
 import time
@@ -20,11 +20,20 @@ from langgraph.graph import END, START, StateGraph
 
 from lucid.mcp import ToolDescriptor
 from lucid.observability import RunEventRecorder
-from lucid.schemas import EventType, RiskLevel
+from lucid.schemas import EventType, RiskLevel, StructuredSummary
 
 from .prompt_builder import PromptBuilder
-from .state import AgentState, estimate_messages_tokens, trim_context_messages
+from .state import (
+    AgentState,
+    estimate_messages_tokens,
+    fold_old_tool_messages,
+    split_into_turns,
+    trim_context_messages,
+)
 from .tool_router import ToolRouter
+
+# 防止按需读取 Artifact 或 DAG 汇总报告自身被再次归档导致死循环
+_NO_OFFLOAD_TOOLS = frozenset({"read_artifact", "search_artifact", "delegate_dag_plan"})
 
 
 def _extract_text(content: Any) -> str:
@@ -75,6 +84,19 @@ def _normalize_descriptors(items: Sequence[ToolDescriptor | BaseTool]) -> list[T
     return normalized
 
 
+def _load_structured_summary(state: AgentState) -> StructuredSummary:
+    raw_struct = state.get("summary_struct")
+    if isinstance(raw_struct, dict) and raw_struct:
+        try:
+            return StructuredSummary.model_validate(raw_struct)
+        except Exception:
+            pass
+    legacy_text = str(state.get("summary") or "").strip()
+    if legacy_text:
+        return StructuredSummary(goal=legacy_text[:200])
+    return StructuredSummary()
+
+
 def build_agent_graph(
     *,
     llm_resolver: Callable[[], BaseChatModel],
@@ -84,20 +106,23 @@ def build_agent_graph(
     prompt_builder: PromptBuilder,
     tool_router: Optional[ToolRouter] = None,
     checkpointer: Optional[BaseCheckpointSaver] = None,
+    memory_service: Optional[Any] = None,
+    consolidator: Optional[Any] = None,
+    approval_guard: Optional[Any] = None,
     model_name: str = "unknown",
     trigger_turns: int = 20,
     keep_turns: int = 8,
-    max_tokens: int = 12000,
+    max_tokens: int = 14400,
+    artifact_offload_chars: int = 3000,
+    tool_fold_after_turns: int = 2,
+    tool_fold_min_chars: int = 500,
     max_parallel_tools: int = 5,
 ):
-    """组装 Lucid 主管家 LangGraph 状态图（START → agent → [tools(并发) → agent]* → END）。
-
-    通过 tools_provider / skill_index_provider 动态读取最新工具与技能索引，
-    实现 MCP 与 Skill 热重载后下一轮立即生效，无需重启服务。
-    """
+    """组装 Lucid 主管家 LangGraph 状态图（START → agent → [tools(并发) → agent]* → END）。"""
     static_tools = _normalize_descriptors(tools or [])
-    router = tool_router or ToolRouter(max_tools=15)
+    router = tool_router or ToolRouter(max_tools=20)
     tool_semaphore = asyncio.Semaphore(max(1, max_parallel_tools))
+    active_consolidator = consolidator or (getattr(memory_service, "consolidator", None) if memory_service else None)
 
     def _current_descriptors() -> list[ToolDescriptor]:
         items = _normalize_descriptors(tools_provider()) if tools_provider is not None else list(static_tools)
@@ -115,47 +140,135 @@ def build_agent_graph(
         recorder: Optional[RunEventRecorder] = configurable.get("recorder")
         persona_name: str = configurable.get("persona", "default")
         pinned_tools: set[str] = configurable.get("pinned_tools") or set()
+        memory_scope: Optional[str] = configurable.get("memory_scope")
 
-        raw_messages = state.get("messages", [])
-        current_summary = state.get("summary", "")
+        raw_messages = list(state.get("messages", []))
+        current_struct = _load_structured_summary(state)
+        current_summary_text = current_struct.render_prompt() or str(state.get("summary") or "")
+        recent_recall_ids = list(state.get("recent_recall_ids") or [])
+        state_updates: dict[str, Any] = {}
 
-        kept_msgs, discarded_msgs = trim_context_messages(
+        # ---------- 1. 通道 A：前置轻量自动记忆召回（仅在每轮 ReAct 第 1 步执行，工具循环不重复查） ----------
+        is_first_step = bool(raw_messages) and isinstance(raw_messages[-1], HumanMessage)
+        turn_context: Optional[dict[str, Any]] = configurable.get("turn_context")
+        recalled_prompt_block: str = str(
+            (turn_context or {}).get("memory_block") or configurable.get("_turn_memory_block") or ""
+        )
+        if is_first_step and memory_service is not None:
+            latest_q = _latest_human_text(raw_messages)
+            t_recall = time.perf_counter()
+            bundle = await memory_service.recall_for_turn(
+                latest_q,
+                scope=memory_scope,
+                recent_recall_ids=recent_recall_ids,
+            )
+            recall_ms = int((time.perf_counter() - t_recall) * 1000)
+            recalled_prompt_block = bundle.prompt_block
+            if isinstance(turn_context, dict):
+                turn_context["memory_block"] = recalled_prompt_block
+            configurable["_turn_memory_block"] = recalled_prompt_block
+
+            if bundle.recall_items or bundle.conflict_warnings:
+                new_ids = [item.memory_id for item in bundle.recall_items]
+                merged_recent = list(dict.fromkeys([*recent_recall_ids, *new_ids]))[-15:]
+                state_updates["recent_recall_ids"] = merged_recent
+                if recorder is not None:
+                    conflict_suffix = (
+                        f"（含 {len(bundle.conflict_warnings)} 条冲突提醒）"
+                        if bundle.conflict_warnings
+                        else ""
+                    )
+                    await recorder.emit(
+                        event_type=EventType.MEMORY_RECALL,
+                        summary=f"召回 {len(bundle.recall_items)} 条长期记忆{conflict_suffix}",
+                        duration_ms=recall_ms,
+                        payload={
+                            "retrieval_mode": bundle.retrieval_mode,
+                            "count": len(bundle.recall_items),
+                            "items": [item.model_dump(mode="json") for item in bundle.recall_items],
+                            "conflict_warnings": bundle.conflict_warnings,
+                        },
+                    )
+
+        # ---------- 2. L1 窗口微压缩（视图折叠较早 ToolMessage）与 L3 硬阈值兜底 ----------
+        folded_view, folded_count, saved_tokens = fold_old_tool_messages(
             raw_messages,
-            trigger_turns=trigger_turns,
-            keep_turns=keep_turns,
-            max_tokens=max_tokens,
+            fold_after_turns=tool_fold_after_turns,
+            min_chars=tool_fold_min_chars,
         )
 
-        state_updates: dict[str, Any] = {}
-        active_summary = current_summary
-        if discarded_msgs:
-            discarded_preview = " | ".join(
-                f"{m.type}: {_extract_text(m.content)[:120]}"
-                for m in discarded_msgs
-                if _extract_text(m.content).strip()
+        # 若普通折叠后仍超过硬 Token 预算，先尝试更激进的非本轮工具折叠，尽量保留正常对话
+        if estimate_messages_tokens(folded_view) > max_tokens:
+            folded_view, folded_count, saved_tokens = fold_old_tool_messages(
+                raw_messages,
+                fold_after_turns=1,
+                min_chars=250,
+                fold_all_except_last_turn=True,
             )
-            merged = f"{current_summary}\n{discarded_preview}".strip() if current_summary else discarded_preview
-            active_summary = merged[-800:]
-            state_updates["summary"] = active_summary
-            remove_cmds = [RemoveMessage(id=m.id) for m in discarded_msgs if getattr(m, "id", None)]
-            if remove_cmds:
-                state_updates["messages"] = remove_cmds
-            if recorder is not None:
-                await recorder.emit(
-                    event_type=EventType.SYSTEM_ACTION,
-                    summary=f"上下文触发双阈值裁剪，归档了 {len(discarded_msgs)} 条旧消息",
-                    payload={
-                        "action": "context_trim",
-                        "discarded_count": len(discarded_msgs),
-                        "kept_count": len(kept_msgs),
-                    },
-                )
 
+        total_turns = len(split_into_turns(raw_messages))
+        need_hard_trim = total_turns >= trigger_turns or estimate_messages_tokens(folded_view) > max_tokens
+
+        active_summary = current_summary_text
+        if need_hard_trim and is_first_step:
+            # 仅在回合起点执行硬裁剪与 RemoveMessage，绝不在 ReAct 工具调用中途裁断本轮工具链
+            kept_raw, discarded_raw = trim_context_messages(
+                raw_messages,
+                trigger_turns=trigger_turns,
+                keep_turns=keep_turns,
+                max_tokens=max_tokens,
+            )
+            if discarded_raw:
+                discarded_turns_count = len(split_into_turns(discarded_raw))
+                if active_consolidator is not None:
+                    updated_struct = await active_consolidator.update_structured_summary(
+                        existing=current_struct,
+                        discarded_messages=discarded_raw,
+                        newly_covered_turns=discarded_turns_count,
+                    )
+                    active_summary = updated_struct.render_prompt()
+                    state_updates["summary_struct"] = updated_struct.model_dump(mode="json")
+                    state_updates["summary"] = active_summary
+                else:
+                    discarded_preview = " | ".join(
+                        f"{m.type}: {_extract_text(m.content)[:120]}"
+                        for m in discarded_raw
+                        if _extract_text(m.content).strip()
+                    )
+                    merged = f"{current_summary_text}\n{discarded_preview}".strip() if current_summary_text else discarded_preview
+                    active_summary = merged[-800:]
+                    state_updates["summary"] = active_summary
+
+                remove_cmds = [RemoveMessage(id=m.id) for m in discarded_raw if getattr(m, "id", None)]
+                if remove_cmds:
+                    state_updates["messages"] = remove_cmds
+
+                folded_view, folded_count, saved_tokens = fold_old_tool_messages(
+                    kept_raw,
+                    fold_after_turns=tool_fold_after_turns,
+                    min_chars=tool_fold_min_chars,
+                )
+                if recorder is not None:
+                    await recorder.emit(
+                        event_type=EventType.SYSTEM_ACTION,
+                        summary=f"上下文触发硬阈值压缩，归档 {len(discarded_raw)} 条旧消息至结构化摘要",
+                        payload={
+                            "action": "context_hard_trim",
+                            "discarded_count": len(discarded_raw),
+                            "discarded_turns": discarded_turns_count,
+                            "kept_count": len(kept_raw),
+                        },
+                    )
+
+        # ---------- 3. 工具路由与 Prompt Cache 友好组装 ----------
+        execution_mode = str(configurable.get("execution_mode") or "auto").lower()
         all_descriptors = _current_descriptors()
+        if execution_mode == "direct":
+            all_descriptors = [d for d in all_descriptors if d.name != "delegate_dag_plan"]
         route_started = time.perf_counter()
         decision = router.route(
             all_descriptors,
-            query=_latest_human_text(kept_msgs),
+            query=_latest_human_text(folded_view),
             pinned_hints=pinned_tools,
         )
         route_ms = int((time.perf_counter() - route_started) * 1000)
@@ -183,9 +296,10 @@ def build_agent_graph(
             persona_name=persona_name,
             summary=active_summary,
             skill_index=skill_index,
+            recalled_memory=recalled_prompt_block,
         )
         msgs_for_llm: list[BaseMessage] = [SystemMessage(content=sys_prompt)] + [
-            m for m in kept_msgs if not isinstance(m, SystemMessage)
+            m for m in folded_view if not isinstance(m, SystemMessage)
         ]
 
         selected_tools = [d.tool for d in decision.selected]
@@ -193,15 +307,19 @@ def build_agent_graph(
         bound_llm = llm.bind_tools(selected_tools) if selected_tools else llm
 
         if recorder is not None:
+            llm_payload: dict[str, Any] = {
+                "model": model_name,
+                "message_count": len(msgs_for_llm),
+                "estimated_tokens": estimate_messages_tokens(msgs_for_llm),
+                "available_tools": decision.selected_names,
+            }
+            if folded_count > 0:
+                llm_payload["folded_tool_messages"] = folded_count
+                llm_payload["folded_saved_tokens"] = saved_tokens
             await recorder.emit(
                 event_type=EventType.LLM_INPUT,
-                summary=f"调用模型 {model_name}（上下文 {len(msgs_for_llm)} 条，约 {estimate_messages_tokens(msgs_for_llm)} tokens）",
-                payload={
-                    "model": model_name,
-                    "message_count": len(msgs_for_llm),
-                    "estimated_tokens": estimate_messages_tokens(msgs_for_llm),
-                    "available_tools": decision.selected_names,
-                },
+                summary=f"调用模型 {model_name}（上下文 {len(msgs_for_llm)} 条，约 {llm_payload['estimated_tokens']} tokens）",
+                payload=llm_payload,
             )
 
         started = time.perf_counter()
@@ -228,6 +346,9 @@ def build_agent_graph(
     async def tools_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         configurable = config.get("configurable", {})
         recorder: Optional[RunEventRecorder] = configurable.get("recorder")
+        session_id: str = str(configurable.get("display_session_id") or configurable.get("thread_id") or "global")
+        run_id: Optional[str] = configurable.get("run_id")
+        turn_context: Optional[dict[str, Any]] = configurable.get("turn_context")
 
         last_msg = state["messages"][-1]
         tool_calls = getattr(last_msg, "tool_calls", None) or []
@@ -241,6 +362,28 @@ def build_agent_graph(
             source = desc.source if desc is not None else "unknown"
             server_name = desc.server_name if desc is not None else None
             risk_level = desc.risk_level.value if desc is not None else RiskLevel.READ_ONLY.value
+
+            # Phase 4B: HITL 风险分级审批门控拦截（副作用工具暂停并落库 lucid_approvals，同轮只读工具不受影响）
+            if desc is not None and approval_guard is not None:
+                approval = await approval_guard.intercept_if_needed(
+                    desc=desc,
+                    tool_args=tool_args if isinstance(tool_args, dict) else {},
+                    tool_call_id=tool_call_id,
+                    session_id=session_id,
+                    run_id=run_id or "run_unknown",
+                    recorder=recorder,
+                )
+                if approval is not None:
+                    if isinstance(turn_context, dict):
+                        pending_list = turn_context.setdefault("pending_approvals", [])
+                        if isinstance(pending_list, list):
+                            pending_list.append(approval.approval_id)
+                    return ToolMessage(
+                        content=approval_guard.build_pending_tool_message(approval),
+                        name=tool_name,
+                        tool_call_id=tool_call_id,
+                        additional_kwargs={"approval_id": approval.approval_id},
+                    )
 
             if recorder is not None:
                 source_label = f"MCP({server_name})" if source == "mcp" and server_name else (
@@ -279,27 +422,55 @@ def build_agent_graph(
                         output_text = f"工具 `{tool_name}` 执行异常：{exc}"
             duration_ms = int((time.perf_counter() - started) * 1000)
 
+            # L0 大信息拦截：超过阈值自动落盘为 Artifact，返回高信息密度引用卡片
+            artifact_id: Optional[str] = None
+            tool_content = output_text
+            if (
+                memory_service is not None
+                and status == "ok"
+                and tool_name not in _NO_OFFLOAD_TOOLS
+                and len(output_text) > artifact_offload_chars
+            ):
+                tool_content, art_meta = await memory_service.offload_large_output(
+                    session_id=session_id,
+                    content=output_text,
+                    source_tool=tool_name,
+                    threshold_chars=artifact_offload_chars,
+                    run_id=run_id,
+                )
+                if art_meta is not None:
+                    artifact_id = art_meta.artifact_id
+
             if recorder is not None:
+                result_payload: dict[str, Any] = {
+                    "tool": tool_name,
+                    "source": source,
+                    "server_name": server_name,
+                    "status": status,
+                    "result": tool_content,
+                }
+                if artifact_id is not None:
+                    result_payload["artifact_id"] = artifact_id
+                    result_payload["offloaded"] = True
+                    result_payload["original_chars"] = len(output_text)
                 await recorder.emit(
                     event_type=EventType.TOOL_RESULT,
-                    summary=f"工具 `{tool_name}` {'执行成功' if status == 'ok' else '执行失败'}（{duration_ms}ms）",
+                    summary=(
+                        f"工具 `{tool_name}` {'执行成功' if status == 'ok' else '执行失败'}"
+                        f"（{duration_ms}ms{'，已归档大输出引用 ' + artifact_id if artifact_id else ''}）"
+                    ),
                     duration_ms=duration_ms,
-                    payload={
-                        "tool": tool_name,
-                        "source": source,
-                        "server_name": server_name,
-                        "status": status,
-                        "result": output_text,
-                    },
+                    payload=result_payload,
                 )
 
+            extra_kwargs = {"artifact_id": artifact_id} if artifact_id else {}
             return ToolMessage(
-                content=output_text,
+                content=tool_content,
                 name=tool_name,
                 tool_call_id=tool_call_id,
+                additional_kwargs=extra_kwargs,
             )
 
-        # 单轮多 tool_calls 自动并发执行（受信号量保护）
         if len(tool_calls) > 1:
             results = list(await asyncio.gather(*(_execute_one(tc) for tc in tool_calls)))
         else:

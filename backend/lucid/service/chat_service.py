@@ -1,14 +1,45 @@
-"""核心对话与会话业务编排服务（类比 Spring @Service）。"""
+"""核心对话与会话业务编排服务（类比 Spring @Service）：含全量消息解耦落盘与 L2 软阈值异步维护。"""
 
-from typing import Any, AsyncIterator, Optional
+import asyncio
+import logging
+import time
+from typing import Any, AsyncIterator, Callable, Literal, Optional
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    BaseMessage,
+    HumanMessage,
+    RemoveMessage,
+    SystemMessage,
+    ToolMessage,
+)
 
+from lucid.config import AppSettings
+from lucid.core import ApprovalStore, DAGOrchestrator, DAGRunStore, PromptBuilder
+from lucid.core.state import (
+    estimate_messages_tokens,
+    fold_old_tool_messages,
+    split_into_turns,
+    trim_context_messages,
+)
+from lucid.memory import MessageStore
 from lucid.observability import AuditEventStore, EventBus, RunEventRecorder
-from lucid.schemas import ChatMessageDTO, ChatResponse, EventType, LucidEvent, SessionInfo
+from lucid.schemas import (
+    ChatMessageDTO,
+    ChatResponse,
+    EventType,
+    LucidEvent,
+    SessionInfo,
+    StructuredSummary,
+)
 
+from .memory_service import MemoryService
 from .session_store import SessionStore
+
+logger = logging.getLogger("lucid.service.chat")
 
 
 class SessionNotFoundError(LookupError):
@@ -29,8 +60,30 @@ def _extract_text(content: Any) -> str:
     return str(content) if content is not None else ""
 
 
+def _lc_message_to_dto(msg: BaseMessage, *, run_id: Optional[str] = None) -> Optional[ChatMessageDTO]:
+    if isinstance(msg, HumanMessage):
+        return ChatMessageDTO(role="human", content=_extract_text(msg.content), run_id=run_id)
+    if isinstance(msg, AIMessage):
+        return ChatMessageDTO(
+            role="ai",
+            content=_extract_text(msg.content),
+            tool_calls=list(getattr(msg, "tool_calls", None) or []),
+            run_id=run_id,
+        )
+    if isinstance(msg, ToolMessage):
+        art_id = (getattr(msg, "additional_kwargs", None) or {}).get("artifact_id")
+        return ChatMessageDTO(
+            role="tool",
+            content=_extract_text(msg.content),
+            name=msg.name,
+            run_id=run_id,
+            artifact_id=art_id,
+        )
+    return None
+
+
 class ChatService:
-    """编排会话管理、LangGraph 对话调用、透明事件流记录与历史回放。"""
+    """编排会话管理、LangGraph 对话调用、独立全量消息存档、L2 异步摘要与透明事件流回放。"""
 
     def __init__(
         self,
@@ -40,20 +93,54 @@ class ChatService:
         audit_store: AuditEventStore,
         event_bus: EventBus,
         checkpointer: Any = None,
+        message_store: Optional[MessageStore] = None,
+        memory_service: Optional[MemoryService] = None,
+        dag_orchestrator: Optional[DAGOrchestrator] = None,
+        dag_store: Optional[DAGRunStore] = None,
+        approval_store: Optional[ApprovalStore] = None,
+        llm_resolver: Optional[Callable[[], BaseChatModel]] = None,
+        prompt_builder: Optional[PromptBuilder] = None,
+        settings: Optional[AppSettings] = None,
     ) -> None:
         self._graph = graph
         self._session_store = session_store
         self._audit_store = audit_store
         self._event_bus = event_bus
         self._checkpointer = checkpointer
+        self._message_store = message_store
+        self._memory_service = memory_service
+        self._dag_orchestrator = dag_orchestrator
+        self._dag_store = dag_store
+        self._approval_store = approval_store
+        self._llm_resolver = llm_resolver
+        self._prompt_builder = prompt_builder
+        self._settings = settings
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     # ---------- 会话 CRUD ----------
 
-    async def create_session(self, *, title: str = "新对话", persona: str = "default") -> SessionInfo:
-        return await self._session_store.create(title=title, persona=persona)
+    async def create_session(
+        self,
+        *,
+        title: str = "新对话",
+        persona: str = "default",
+        session_type: Literal["chat", "task"] = "chat",
+        task_id: Optional[str] = None,
+    ) -> SessionInfo:
+        return await self._session_store.create(
+            title=title,
+            persona=persona,
+            session_type=session_type,
+            task_id=task_id,
+        )
 
-    async def list_sessions(self, *, limit: int = 100) -> list[SessionInfo]:
-        return await self._session_store.list_all(limit=limit)
+    async def list_sessions(
+        self,
+        *,
+        limit: int = 100,
+        session_type: Optional[Literal["chat", "task"]] = None,
+    ) -> list[SessionInfo]:
+        return await self._session_store.list_all(limit=limit, session_type=session_type)
 
     async def get_session(self, session_id: str) -> SessionInfo:
         info = await self._session_store.get(session_id)
@@ -66,6 +153,14 @@ class ChatService:
         if not deleted:
             raise SessionNotFoundError(f"未找到会话: {session_id}")
         await self._audit_store.delete_by_session(session_id)
+        if self._message_store is not None:
+            await self._message_store.delete_by_session(session_id)
+        if self._memory_service is not None:
+            await self._memory_service.delete_session_artifacts(session_id)
+        if self._dag_store is not None:
+            await self._dag_store.delete_by_session(session_id)
+        if self._approval_store is not None:
+            await self._approval_store.delete_by_session(session_id)
         if self._checkpointer is not None and hasattr(self._checkpointer, "adelete_thread"):
             await self._checkpointer.adelete_thread(session_id)
 
@@ -73,6 +168,12 @@ class ChatService:
 
     async def get_messages(self, session_id: str) -> list[ChatMessageDTO]:
         await self.get_session(session_id)
+        # 优先从独立全量消息表读取，即使工作记忆 Checkpoint 已执行 RemoveMessage 裁剪，前端历史仍 100% 完整
+        if self._message_store is not None:
+            stored = await self._message_store.list_by_session(session_id)
+            if stored:
+                return stored
+
         snapshot = await self._graph.aget_state({"configurable": {"thread_id": session_id}})
         raw_messages: list[BaseMessage] = []
         if snapshot is not None and getattr(snapshot, "values", None):
@@ -80,24 +181,9 @@ class ChatService:
 
         result: list[ChatMessageDTO] = []
         for msg in raw_messages:
-            if isinstance(msg, HumanMessage):
-                result.append(ChatMessageDTO(role="human", content=_extract_text(msg.content)))
-            elif isinstance(msg, AIMessage):
-                result.append(
-                    ChatMessageDTO(
-                        role="ai",
-                        content=_extract_text(msg.content),
-                        tool_calls=list(getattr(msg, "tool_calls", None) or []),
-                    )
-                )
-            elif isinstance(msg, ToolMessage):
-                result.append(
-                    ChatMessageDTO(
-                        role="tool",
-                        content=_extract_text(msg.content),
-                        name=msg.name,
-                    )
-                )
+            dto = _lc_message_to_dto(msg)
+            if dto is not None:
+                result.append(dto)
         return result
 
     async def list_session_events(
@@ -115,7 +201,13 @@ class ChatService:
 
     # ---------- 同步对话（Swagger / HTTP 调试与调用） ----------
 
-    async def chat(self, session_id: str, content: str) -> ChatResponse:
+    async def chat(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        execution_mode: Literal["auto", "direct", "dag"] = "auto",
+    ) -> ChatResponse:
         session = await self.get_session(session_id)
         run_id = f"run_{uuid4().hex[:12]}"
         recorder = RunEventRecorder(
@@ -124,33 +216,157 @@ class ChatService:
             event_bus=self._event_bus,
             audit_store=self._audit_store,
         )
-        config = {
-            "configurable": {
-                "thread_id": session_id,
-                "run_id": run_id,
-                "persona": session.persona,
-                "recorder": recorder,
-                "pinned_tools": set(),
-            }
-        }
 
+        # 显式 dag 模式：直通 Planner + 动态 DAG 并发执行 + 主管家统一人格汇总
+        if execution_mode == "dag" and self._dag_orchestrator is not None:
+            reply, dag_run_id, pending_approvals = await self._execute_direct_dag(
+                session=session,
+                content=content,
+                run_id=run_id,
+                recorder=recorder,
+            )
+            return ChatResponse(
+                session_id=session_id,
+                run_id=run_id,
+                reply=reply,
+                dag_run_id=dag_run_id,
+                pending_approvals=pending_approvals,
+                events=recorder.events,
+            )
+
+        turn_context: dict[str, Any] = {}
+        dag_run_ids: list[str] = []
+        configurable: dict[str, Any] = {
+            "thread_id": session_id,
+            "display_session_id": session_id,
+            "run_id": run_id,
+            "persona": session.persona,
+            "recorder": recorder,
+            "pinned_tools": set(),
+            "execution_mode": execution_mode,
+            "turn_context": turn_context,
+            "dag_run_ids": dag_run_ids,
+        }
+        config = {"configurable": configurable}
+
+        before_ids = await self._snapshot_message_ids(session_id)
         final_state = await self._graph.ainvoke(
             {"messages": [HumanMessage(content=content)]},
             config=config,
         )
 
         reply = self._extract_last_ai_reply(final_state.get("messages", []))
+        new_dtos = await self._persist_turn_messages(
+            session_id=session_id,
+            run_id=run_id,
+            before_ids=before_ids,
+            after_messages=final_state.get("messages", []),
+        )
         await self._auto_touch_session(session, content)
+        self._schedule_post_turn_maintenance(session_id=session_id, run_id=run_id, new_messages=new_dtos)
+
+        resolved_dag_id = turn_context.get("dag_run_id") or (dag_run_ids[-1] if dag_run_ids else None)
+        pending_approvals = list(dict.fromkeys(turn_context.get("pending_approvals") or []))
         return ChatResponse(
             session_id=session_id,
             run_id=run_id,
             reply=reply,
+            dag_run_id=resolved_dag_id,
+            pending_approvals=pending_approvals,
+            events=recorder.events,
+        )
+
+    # ---------- 主动定时任务独立隔离执行入口（独立 thread_id + 归档至专属任务会话） ----------
+
+    async def run_scheduled_task(
+        self,
+        *,
+        task_id: str,
+        task_name: str,
+        display_session_id: str,
+        prompt: str,
+        persona: str = "default",
+        execution_mode: Literal["auto", "direct", "dag"] = "auto",
+        memory_scope: str = "global",
+    ) -> ChatResponse:
+        """由 HeartbeatScheduler 调用：使用独立隔离执行 thread_id 推理，结果与事件归档至绑定展示会话。"""
+        session = await self.get_session(display_session_id)
+        run_id = f"trun_{uuid4().hex[:12]}"
+        exec_thread_id = f"taskrun_{task_id}_{run_id}"
+        recorder = RunEventRecorder(
+            session_id=display_session_id,
+            run_id=run_id,
+            event_bus=self._event_bus,
+            audit_store=self._audit_store,
+        )
+
+        if execution_mode == "dag" and self._dag_orchestrator is not None:
+            reply, dag_run_id, pending_approvals = await self._execute_direct_dag(
+                session=session,
+                content=prompt,
+                run_id=run_id,
+                recorder=recorder,
+                memory_scope=memory_scope,
+                sync_checkpoint=False,
+            )
+            return ChatResponse(
+                session_id=display_session_id,
+                run_id=run_id,
+                reply=reply,
+                dag_run_id=dag_run_id,
+                pending_approvals=pending_approvals,
+                events=recorder.events,
+            )
+
+        turn_context: dict[str, Any] = {}
+        dag_run_ids: list[str] = []
+        configurable: dict[str, Any] = {
+            "thread_id": exec_thread_id,
+            "display_session_id": display_session_id,
+            "run_id": run_id,
+            "persona": persona or session.persona,
+            "recorder": recorder,
+            "pinned_tools": set(),
+            "execution_mode": execution_mode,
+            "memory_scope": memory_scope,
+            "turn_context": turn_context,
+            "dag_run_ids": dag_run_ids,
+        }
+        final_state = await self._graph.ainvoke(
+            {"messages": [HumanMessage(content=f"[定时任务：{task_name}]\n{prompt}")]},
+            config={"configurable": configurable},
+        )
+        reply = self._extract_last_ai_reply(final_state.get("messages", []))
+        if self._message_store is not None:
+            await self._message_store.append_many(
+                display_session_id,
+                [
+                    ChatMessageDTO(role="human", content=f"[定时触发：{task_name}] {prompt}", run_id=run_id),
+                    ChatMessageDTO(role="ai", content=reply, run_id=run_id),
+                ],
+                run_id=run_id,
+            )
+        await self._session_store.touch(display_session_id)
+        resolved_dag_id = turn_context.get("dag_run_id") or (dag_run_ids[-1] if dag_run_ids else None)
+        pending_approvals = list(dict.fromkeys(turn_context.get("pending_approvals") or []))
+        return ChatResponse(
+            session_id=display_session_id,
+            run_id=run_id,
+            reply=reply,
+            dag_run_id=resolved_dag_id,
+            pending_approvals=pending_approvals,
             events=recorder.events,
         )
 
     # ---------- 流式对话（WebSocket 打字机输出 + 同步透明事件广播） ----------
 
-    async def stream_chat(self, session_id: str, content: str) -> AsyncIterator[dict[str, Any]]:
+    async def stream_chat(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        execution_mode: Literal["auto", "direct", "dag"] = "auto",
+    ) -> AsyncIterator[dict[str, Any]]:
         session = await self.get_session(session_id)
         run_id = f"run_{uuid4().hex[:12]}"
         recorder = RunEventRecorder(
@@ -159,16 +375,38 @@ class ChatService:
             event_bus=self._event_bus,
             audit_store=self._audit_store,
         )
-        config = {
-            "configurable": {
-                "thread_id": session_id,
-                "run_id": run_id,
-                "persona": session.persona,
-                "recorder": recorder,
-                "pinned_tools": set(),
-            }
-        }
 
+        if execution_mode == "dag" and self._dag_orchestrator is not None:
+            reply, dag_run_id, pending_approvals = await self._execute_direct_dag(
+                session=session,
+                content=content,
+                run_id=run_id,
+                recorder=recorder,
+            )
+            if reply:
+                yield {"type": "token", "run_id": run_id, "delta": reply}
+            done_f: dict[str, Any] = {"type": "done", "run_id": run_id, "reply": reply, "dag_run_id": dag_run_id}
+            if pending_approvals:
+                done_f["pending_approvals"] = pending_approvals
+            yield done_f
+            return
+
+        turn_context: dict[str, Any] = {}
+        dag_run_ids: list[str] = []
+        configurable: dict[str, Any] = {
+            "thread_id": session_id,
+            "display_session_id": session_id,
+            "run_id": run_id,
+            "persona": session.persona,
+            "recorder": recorder,
+            "pinned_tools": set(),
+            "execution_mode": execution_mode,
+            "turn_context": turn_context,
+            "dag_run_ids": dag_run_ids,
+        }
+        config = {"configurable": configurable}
+
+        before_ids = await self._snapshot_message_ids(session_id)
         streamed_chunks: list[str] = []
         last_full_reply = ""
 
@@ -198,12 +436,323 @@ class ChatService:
                         last_full_reply = candidate
 
         final_reply = "".join(streamed_chunks) or last_full_reply
-        # 兼容非流式替身模型：若底层模型未触发 messages chunk，则回退发送完整回复帧
         if not streamed_chunks and final_reply:
             yield {"type": "token", "run_id": run_id, "delta": final_reply}
 
+        snapshot = await self._graph.aget_state({"configurable": {"thread_id": session_id}})
+        after_messages = (
+            list(snapshot.values.get("messages", []) or [])
+            if (snapshot is not None and getattr(snapshot, "values", None))
+            else []
+        )
+        new_dtos = await self._persist_turn_messages(
+            session_id=session_id,
+            run_id=run_id,
+            before_ids=before_ids,
+            after_messages=after_messages,
+        )
         await self._auto_touch_session(session, content)
-        yield {"type": "done", "run_id": run_id, "reply": final_reply}
+        self._schedule_post_turn_maintenance(session_id=session_id, run_id=run_id, new_messages=new_dtos)
+        done_frame: dict[str, Any] = {"type": "done", "run_id": run_id, "reply": final_reply}
+        resolved_dag_id = turn_context.get("dag_run_id") or (dag_run_ids[-1] if dag_run_ids else None)
+        if resolved_dag_id:
+            done_frame["dag_run_id"] = resolved_dag_id
+        pending_approvals = list(dict.fromkeys(turn_context.get("pending_approvals") or []))
+        if pending_approvals:
+            done_frame["pending_approvals"] = pending_approvals
+        yield done_frame
+
+    async def _execute_direct_dag(
+        self,
+        *,
+        session: SessionInfo,
+        content: str,
+        run_id: str,
+        recorder: RunEventRecorder,
+        memory_scope: Optional[str] = None,
+        sync_checkpoint: bool = True,
+    ) -> tuple[str, str, list[str]]:
+        """显式 execution_mode='dag' 直通路径：前置召回 → 动态 DAG 执行 → 主管家 Aggregator 汇总。"""
+        assert self._dag_orchestrator is not None
+        recalled_block = ""
+        if self._memory_service is not None:
+            t_rec = time.perf_counter()
+            bundle = await self._memory_service.recall_for_turn(content, scope=memory_scope)
+            rec_ms = int((time.perf_counter() - t_rec) * 1000)
+            recalled_block = bundle.prompt_block
+            if bundle.recall_items or bundle.conflict_warnings:
+                await recorder.emit(
+                    event_type=EventType.MEMORY_RECALL,
+                    summary=f"召回 {len(bundle.recall_items)} 条长期记忆",
+                    duration_ms=rec_ms,
+                    payload={
+                        "retrieval_mode": bundle.retrieval_mode,
+                        "count": len(bundle.recall_items),
+                        "items": [i.model_dump(mode="json") for i in bundle.recall_items],
+                        "conflict_warnings": bundle.conflict_warnings,
+                    },
+                )
+
+        record = await self._dag_orchestrator.plan_and_execute(
+            goal=content,
+            session_id=session.session_id,
+            run_id=run_id,
+            recorder=recorder,
+            recalled_memory=recalled_block,
+            memory_scope=memory_scope,
+        )
+        pending_approvals = [
+            n.pending_approval_id for n in record.nodes.values() if n.pending_approval_id
+        ]
+
+        # 主管家 Aggregator 统一人格汇总
+        reply = record.final_summary
+        if self._llm_resolver is not None:
+            sys_text = (
+                self._prompt_builder.build_system_prompt(
+                    persona_name=session.persona,
+                    recalled_memory=recalled_block,
+                )
+                if self._prompt_builder is not None
+                else "你是 Lucid，请以清晰、克制的管家风格汇总以下多 Agent 执行结论。"
+            )
+            agg_msgs: list[BaseMessage] = [
+                SystemMessage(content=sys_text),
+                HumanMessage(
+                    content=(
+                        f"用户原始请求：{content}\n\n"
+                        f"以下是动态 DAG 多 Agent 并发执行得到的黑板汇总报告，请为用户整合成最终清晰回复"
+                        f"（若有节点处于 waiting_approval，请醒目告知审批 ID 与待确认事项）：\n\n"
+                        f"{record.final_summary}"
+                    )
+                ),
+            ]
+            model_name = self._settings.llm_model if self._settings else "unknown"
+            await recorder.emit(
+                event_type=EventType.LLM_INPUT,
+                summary=f"主管家汇总 DAG 结论（模型 {model_name}）",
+                payload={
+                    "model": model_name,
+                    "phase": "dag_aggregator",
+                    "dag_run_id": record.dag_run_id,
+                    "estimated_tokens": estimate_messages_tokens(agg_msgs),
+                },
+            )
+            t0 = time.perf_counter()
+            resp = await self._llm_resolver().ainvoke(agg_msgs)
+            dur_ms = int((time.perf_counter() - t0) * 1000)
+            candidate = _extract_text(resp.content).strip() if isinstance(resp, AIMessage) else _extract_text(resp).strip()
+            if candidate:
+                reply = candidate
+            await recorder.emit(
+                event_type=EventType.AI_MESSAGE,
+                summary=f"生成 DAG 汇总回复（{len(reply)} 字）",
+                duration_ms=dur_ms,
+                payload={"content": reply, "dag_run_id": record.dag_run_id},
+            )
+
+        new_dtos = [
+            ChatMessageDTO(role="human", content=content, run_id=run_id),
+            ChatMessageDTO(role="ai", content=reply, run_id=run_id),
+        ]
+        if self._message_store is not None:
+            await self._message_store.append_many(session.session_id, new_dtos, run_id=run_id)
+        if sync_checkpoint and hasattr(self._graph, "aupdate_state"):
+            try:
+                await self._graph.aupdate_state(
+                    {"configurable": {"thread_id": session.session_id}},
+                    {"messages": [HumanMessage(content=content), AIMessage(content=reply)]},
+                    as_node="agent",
+                )
+            except Exception:
+                logger.debug("跳过直通 DAG 的 Checkpoint 状态同步", exc_info=True)
+
+        await self._auto_touch_session(session, content)
+        if sync_checkpoint:
+            self._schedule_post_turn_maintenance(session_id=session.session_id, run_id=run_id, new_messages=new_dtos)
+        return reply, record.dag_run_id, pending_approvals
+
+    # ---------- L2 软阈值异步维护与优雅停机 ----------
+
+    async def drain_background_tasks(self, *, timeout: float = 5.0) -> None:
+        """等待所有正在进行的 L2 后台压缩/记忆提炼任务结束（用于测试确定性验证与优雅停机）。"""
+        if not self._bg_tasks:
+            return
+        pending = list(self._bg_tasks)
+        done, still_pending = await asyncio.wait(pending, timeout=timeout)
+        for task in still_pending:
+            task.cancel()
+        if still_pending:
+            await asyncio.gather(*still_pending, return_exceptions=True)
+
+    def _schedule_post_turn_maintenance(
+        self,
+        *,
+        session_id: str,
+        run_id: str,
+        new_messages: list[ChatMessageDTO],
+    ) -> None:
+        if self._memory_service is None:
+            return
+        auto_consolidate = self._settings.memory_auto_consolidate if self._settings else True
+        if not auto_consolidate:
+            return
+
+        task = asyncio.create_task(
+            self._run_post_turn_maintenance(session_id=session_id, run_id=run_id, new_messages=new_messages)
+        )
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _run_post_turn_maintenance(
+        self,
+        *,
+        session_id: str,
+        run_id: str,
+        new_messages: list[ChatMessageDTO],
+    ) -> None:
+        assert self._memory_service is not None
+        try:
+            # 1. L2 软阈值异步摘要压缩（避免在下一轮用户输入时同步阻塞）
+            await self._try_soft_async_compress(session_id=session_id, parent_run_id=run_id)
+
+            # 2. 后台长期记忆提炼与冲突消解
+            if new_messages:
+                report = await self._memory_service.consolidate_messages(
+                    session_id=session_id,
+                    messages=new_messages,
+                    run_id=run_id,
+                )
+                changed = (
+                    report.facts_added
+                    + report.facts_updated
+                    + report.facts_conflicted
+                    + report.episodes_created
+                    + report.episodes_merged
+                )
+                if changed > 0:
+                    bg_recorder = RunEventRecorder(
+                        session_id=session_id,
+                        run_id=f"mem_{uuid4().hex[:10]}",
+                        parent_run_id=run_id,
+                        event_bus=self._event_bus,
+                        audit_store=self._audit_store,
+                    )
+                    await bg_recorder.emit(
+                        event_type=EventType.SYSTEM_ACTION,
+                        summary=(
+                            f"后台提炼记忆完成：新增事实 {report.facts_added}、更新 {report.facts_updated}、"
+                            f"冲突待审 {report.facts_conflicted}、情景记忆 {report.episodes_created + report.episodes_merged}"
+                        ),
+                        payload={"action": "memory_consolidate", **report.model_dump(mode="json")},
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("L2 后台记忆维护异常 session_id=%s", session_id)
+
+    async def _try_soft_async_compress(self, *, session_id: str, parent_run_id: str) -> None:
+        if self._memory_service is None or not hasattr(self._graph, "aupdate_state"):
+            return
+        soft_turns = self._settings.context_soft_trigger_turns if self._settings else 12
+        keep_turns = self._settings.context_keep_turns if self._settings else 8
+        budget = self._settings.context_budget_tokens if self._settings else 16000
+        soft_ratio = self._settings.context_soft_token_ratio if self._settings else 0.70
+        soft_tokens = int(budget * soft_ratio)
+
+        snapshot = await self._graph.aget_state({"configurable": {"thread_id": session_id}})
+        if snapshot is None or not getattr(snapshot, "values", None):
+            return
+        raw_messages: list[BaseMessage] = list(snapshot.values.get("messages", []) or [])
+        turns = split_into_turns(raw_messages)
+        folded_view, _, _ = fold_old_tool_messages(raw_messages)
+        est_tokens = estimate_messages_tokens(folded_view)
+
+        if len(turns) < soft_turns and est_tokens <= soft_tokens:
+            return
+
+        _, discarded = trim_context_messages(
+            raw_messages,
+            trigger_turns=soft_turns,
+            keep_turns=keep_turns,
+            max_tokens=soft_tokens,
+        )
+        if not discarded:
+            return
+
+        raw_struct = snapshot.values.get("summary_struct")
+        existing_struct = (
+            StructuredSummary.model_validate(raw_struct)
+            if isinstance(raw_struct, dict) and raw_struct
+            else StructuredSummary(goal=str(snapshot.values.get("summary") or "")[:200])
+        )
+        discarded_turns = len(split_into_turns(discarded))
+        new_struct = await self._memory_service.consolidator.update_structured_summary(
+            existing=existing_struct,
+            discarded_messages=discarded,
+            newly_covered_turns=discarded_turns,
+        )
+        remove_cmds = [RemoveMessage(id=m.id) for m in discarded if getattr(m, "id", None)]
+        updates: dict[str, Any] = {
+            "summary_struct": new_struct.model_dump(mode="json"),
+            "summary": new_struct.render_prompt(),
+        }
+        if remove_cmds:
+            updates["messages"] = remove_cmds
+
+        await self._graph.aupdate_state(
+            {"configurable": {"thread_id": session_id}},
+            updates,
+            as_node="agent",
+        )
+        bg_recorder = RunEventRecorder(
+            session_id=session_id,
+            run_id=f"cmp_{uuid4().hex[:10]}",
+            parent_run_id=parent_run_id,
+            event_bus=self._event_bus,
+            audit_store=self._audit_store,
+        )
+        await bg_recorder.emit(
+            event_type=EventType.SYSTEM_ACTION,
+            summary=f"L2 软阈值异步摘要完成，归档 {len(discarded)} 条旧消息（已覆盖至第 {new_struct.covered_until_turn} 轮）",
+            payload={
+                "action": "context_soft_compress",
+                "discarded_count": len(discarded),
+                "discarded_turns": discarded_turns,
+                "covered_until_turn": new_struct.covered_until_turn,
+            },
+        )
+
+    # ---------- 辅助方法 ----------
+
+    async def _snapshot_message_ids(self, session_id: str) -> set[str]:
+        if self._message_store is None:
+            return set()
+        snapshot = await self._graph.aget_state({"configurable": {"thread_id": session_id}})
+        if snapshot is None or not getattr(snapshot, "values", None):
+            return set()
+        msgs = snapshot.values.get("messages", []) or []
+        return {str(m.id) for m in msgs if getattr(m, "id", None)}
+
+    async def _persist_turn_messages(
+        self,
+        *,
+        session_id: str,
+        run_id: str,
+        before_ids: set[str],
+        after_messages: list[BaseMessage],
+    ) -> list[ChatMessageDTO]:
+        new_dtos: list[ChatMessageDTO] = []
+        for msg in after_messages:
+            mid = getattr(msg, "id", None)
+            if mid is not None and str(mid) in before_ids:
+                continue
+            dto = _lc_message_to_dto(msg, run_id=run_id)
+            if dto is not None:
+                new_dtos.append(dto)
+        if self._message_store is not None and new_dtos:
+            await self._message_store.append_many(session_id, new_dtos, run_id=run_id)
+        return new_dtos
 
     async def _auto_touch_session(self, session: SessionInfo, user_content: str) -> None:
         auto_title: Optional[str] = None
