@@ -1,14 +1,21 @@
-/** Lucid 极简对话中心全局状态管理（Zustand） */
+/** Lucid 极简对话中心全局状态管理（Zustand · 支持多会话后台长任务并发、断线重连、插话与断点续跑） */
 
 import { create } from "zustand";
-import { lucidApi, streamChatOverWebSocket } from "../api/client";
+import {
+  attachRunOverWebSocket,
+  lucidApi,
+  streamChatOverWebSocket,
+  type StreamChatCallbacks,
+} from "../api/client";
 import type {
   ApprovalItem,
   ChatMessageDTO,
   DAGRunRecord,
   HealthData,
   LucidEvent,
+  RunRecord,
   SessionInfo,
+  SteerNote,
   UploadedFileDTO,
 } from "../types/lucid";
 
@@ -23,7 +30,7 @@ export interface ToastItem {
   message: string;
 }
 
-/** 序列化带附件的用户消息（确保 AI 读取到路径/摘录，同时前端可无损还原为精致附件胶囊） */
+/** 序列化带附件的用户消息（用户原话置前确保会话标题干净，完整上下文供 AI 解析） */
 export function composeMessageWithAttachments(
   userText: string,
   attachments: UploadedFileDTO[]
@@ -68,6 +75,16 @@ export interface ParsedAttachmentMeta {
   lines?: number;
 }
 
+const SAFE_ATTACHMENT_URL_RE =
+  /^\/api\/files\/[A-Za-z0-9._\-\u4e00-\u9fff]+\/[A-Za-z0-9._\-\u4e00-\u9fff]+$/;
+
+/** F2: 严格校验附件 URL 必须为本站安全附件端点，阻断恶意协议或外部跟踪链接注入 */
+export function isSafeAttachmentUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.includes("..")) return false;
+  return SAFE_ATTACHMENT_URL_RE.test(trimmed);
+}
+
 /** 从历史用户消息中提取结构化附件元信息与干净的用户原话 */
 export function parseMessageWithAttachments(raw: string): {
   text: string;
@@ -79,10 +96,11 @@ export function parseMessageWithAttachments(raw: string): {
   while ((match = fileTagRegex.exec(raw)) !== null) {
     const params = new URLSearchParams(match[1]);
     const filename = params.get("name") || "附件";
+    const rawUrl = params.get("url") || "";
     attachments.push({
       filename,
       relativePath: params.get("path") || "",
-      downloadUrl: params.get("url") || "",
+      downloadUrl: isSafeAttachmentUrl(rawUrl) ? rawUrl.trim() : "",
       sizeBytes: Number(params.get("size") || 0),
       kind: (params.get("type") as "image" | "text" | "binary") || "binary",
       artifactId: params.get("artifact") || undefined,
@@ -98,6 +116,26 @@ export function parseMessageWithAttachments(raw: string): {
   return { text: cleaned.trim(), attachments };
 }
 
+/** F3: 仅依据每个会话最新一条记录判定挂起状态，避免旧 paused_interrupted 永久覆盖已完成的新对话 */
+function indexRunsBySession(runs: RunRecord[]): Record<string, RunRecord> {
+  const map: Record<string, RunRecord> = {};
+  const latestSeen = new Set<string>();
+  for (const r of runs) {
+    if (r.status === "running" || r.status === "queued") {
+      map[r.session_id] = r;
+      latestSeen.add(r.session_id);
+      continue;
+    }
+    if (!latestSeen.has(r.session_id)) {
+      latestSeen.add(r.session_id);
+      if (r.status === "paused_interrupted") {
+        map[r.session_id] = r;
+      }
+    }
+  }
+  return map;
+}
+
 interface LucidState {
   // Theme & clean layout
   theme: ThemeMode;
@@ -109,10 +147,11 @@ interface LucidState {
   memorySubTab: MemorySubTab;
   memorySearchHint: string;
 
-  // Health & badges
+  // Health & badges & global background runs
   health: HealthData | null;
   pendingApprovals: ApprovalItem[];
   pendingConflictsCount: number;
+  activeRunsBySession: Record<string, RunRecord>;
 
   // Unified sessions & active chat
   sessions: SessionInfo[];
@@ -122,6 +161,7 @@ interface LucidState {
   events: LucidEvent[];
   dags: DAGRunRecord[];
   sessionApprovals: ApprovalItem[];
+  interruptedRun: RunRecord | null;
   loadingSessionData: boolean;
 
   // On-demand inspector selections
@@ -130,13 +170,14 @@ interface LucidState {
   selectedArtifactId: string | null;
   selectedNodeFilter: string | null;
 
-  // Streaming state (backend always uses smart `auto` orchestration)
+  // Live streaming / attached background run state (for currentSessionId)
   isStreaming: boolean;
   streamingText: string;
   streamingRunId: string | null;
   streamingEvents: LucidEvent[];
+  streamingSteerNotes: SteerNote[];
   streamingStartedAt: number | null;
-  abortStreamFn: (() => void) | null;
+  detachStreamFn: (() => void) | null;
 
   // Notifications
   toasts: ToastItem[];
@@ -163,7 +204,11 @@ interface LucidState {
   refreshSessionData: (sessionId?: string) => Promise<void>;
 
   sendMessage: (content: string, attachments?: UploadedFileDTO[]) => Promise<void>;
-  abortStreaming: () => void;
+  attachToRun: (sessionId: string, runId?: string, seedRun?: RunRecord) => void;
+  detachStreaming: () => void;
+  cancelCurrentRun: () => Promise<void>;
+  steerCurrentRun: (instruction: string) => Promise<void>;
+  resumeInterruptedRun: (runId: string, note?: string) => Promise<void>;
 
   inspectRun: (runId: string, preferredTab?: InspectorTab) => void;
   inspectArtifact: (artifactId: string) => void;
@@ -201,15 +246,263 @@ function applyThemeToDom(theme: ThemeMode): void {
 }
 
 let dagRefreshTimer: number | null = null;
+let wsReconnectTimer: number | null = null;
+let wsReconnectAttempts = 0;
+const MAX_WS_RECONNECT_ATTEMPTS = 3;
+
+function clearWsReconnectTimer(): void {
+  if (wsReconnectTimer !== null) {
+    window.clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+}
 
 export const useLucidStore = create<LucidState>((set, get) => {
   const initialTheme = readInitialTheme();
   applyThemeToDom(initialTheme);
 
+  const scheduleLiveDagFetch = (sid: string, maybeDagId?: string | null) => {
+    if (dagRefreshTimer) window.clearTimeout(dagRefreshTimer);
+    dagRefreshTimer = window.setTimeout(() => {
+      void lucidApi
+        .listDags(sid)
+        .then((dags) => {
+          if (get().currentSessionId !== sid) return;
+          const targetDagId = maybeDagId || dags[0]?.dag_run_id || get().selectedDagRunId;
+          set({ dags, selectedDagRunId: targetDagId ?? null });
+        })
+        .catch(() => {});
+    }, 180);
+  };
+
+  const buildStreamCallbacks = (sessionId: string): StreamChatCallbacks => ({
+    onRunStarted: (run) => {
+      wsReconnectAttempts = 0;
+      clearWsReconnectTimer();
+      set((s) => {
+        const nextMap = { ...s.activeRunsBySession, [sessionId]: run };
+        if (s.currentSessionId !== sessionId) return { activeRunsBySession: nextMap };
+        return {
+          activeRunsBySession: nextMap,
+          streamingRunId: run.run_id,
+          selectedRunId: run.run_id,
+          streamingSteerNotes: run.steer_notes ?? [],
+          interruptedRun: null,
+        };
+      });
+    },
+
+    onRunSnapshot: (run, pastEvents) => {
+      wsReconnectAttempts = 0;
+      clearWsReconnectTimer();
+      set((s) => {
+        const nextMap = { ...s.activeRunsBySession, [sessionId]: run };
+        if (s.currentSessionId !== sessionId) return { activeRunsBySession: nextMap };
+
+        // 合并历史与当前事件（去重）
+        const evIds = new Set(s.events.map((e) => e.event_id));
+        const mergedEvents = [...s.events];
+        for (const ev of pastEvents) {
+          if (!evIds.has(ev.event_id)) {
+            mergedEvents.push(ev);
+            evIds.add(ev.event_id);
+          }
+        }
+        const startedMs = run.started_at ? new Date(run.started_at).getTime() : Date.now();
+
+        // 若后台任务有用户提问尚未落库到 messages，则先补一条乐观展示
+        const hasPromptInMessages = s.messages.some(
+          (m) => m.role === "human" && m.content === run.prompt
+        );
+        const nextMessages =
+          !hasPromptInMessages && run.prompt
+            ? [...s.messages, { role: "human" as const, content: run.prompt, run_id: run.run_id }]
+            : s.messages;
+
+        return {
+          activeRunsBySession: nextMap,
+          messages: nextMessages,
+          isStreaming: true,
+          streamingRunId: run.run_id,
+          selectedRunId: run.run_id,
+          selectedDagRunId: run.dag_run_id || s.selectedDagRunId,
+          streamingText: run.partial_reply || "",
+          streamingEvents: pastEvents,
+          streamingSteerNotes: run.steer_notes ?? [],
+          streamingStartedAt: Number.isNaN(startedMs) ? Date.now() : startedMs,
+          events: mergedEvents,
+          interruptedRun: null,
+        };
+      });
+      if (run.dag_run_id) {
+        scheduleLiveDagFetch(sessionId, run.dag_run_id);
+      }
+    },
+
+    onIdle: () => {
+      if (get().currentSessionId !== sessionId) return;
+      set({
+        isStreaming: false,
+        streamingRunId: null,
+        streamingText: "",
+        streamingEvents: [],
+        streamingSteerNotes: [],
+        streamingStartedAt: null,
+        detachStreamFn: null,
+      });
+    },
+
+    onEvent: (event) => {
+      wsReconnectAttempts = 0;
+      set((s) => {
+        if (s.currentSessionId !== sessionId) return s;
+        const exists = s.streamingEvents.some((e) => e.event_id === event.event_id);
+        const nextStreamingEvents = exists ? s.streamingEvents : [...s.streamingEvents, event];
+        const nextAllEvents = s.events.some((e) => e.event_id === event.event_id)
+          ? s.events
+          : [...s.events, event];
+        // B5: 子 Agent 事件带有 parent_run_id，绝不能用 sub_* 覆盖主运行 streamingRunId
+        const rootRunId = event.parent_run_id || event.run_id;
+        return {
+          streamingRunId: s.streamingRunId || rootRunId,
+          selectedRunId: s.streamingRunId || rootRunId || s.selectedRunId,
+          streamingEvents: nextStreamingEvents,
+          events: nextAllEvents,
+        };
+      });
+
+      if (
+        event.event_type === "dag_plan_created" ||
+        event.event_type === "dag_node_started" ||
+        event.event_type === "dag_node_completed" ||
+        event.event_type === "dag_replanned"
+      ) {
+        const dagId = (event.payload?.dag_run_id as string | undefined) ?? null;
+        scheduleLiveDagFetch(sessionId, dagId);
+      }
+
+      if (event.event_type === "approval_required") {
+        void get().refreshGlobalBadges();
+      }
+    },
+
+    onToken: (delta, runId) => {
+      set((s) => {
+        if (s.currentSessionId !== sessionId) return s;
+        return {
+          streamingText: s.streamingText + delta,
+          streamingRunId: runId || s.streamingRunId,
+          selectedRunId: runId || s.selectedRunId,
+        };
+      });
+    },
+
+    onSteer: (note) => {
+      set((s) => {
+        if (s.currentSessionId !== sessionId) return s;
+        if (s.streamingSteerNotes.some((n) => n.note_id === note.note_id)) return s;
+        return { streamingSteerNotes: [...s.streamingSteerNotes, note] };
+      });
+    },
+
+    onCancelled: () => {
+      set((s) => {
+        const nextMap = { ...s.activeRunsBySession };
+        delete nextMap[sessionId];
+        if (s.currentSessionId !== sessionId) return { activeRunsBySession: nextMap };
+        return {
+          activeRunsBySession: nextMap,
+          isStreaming: false,
+          streamingText: "",
+          streamingRunId: null,
+          streamingEvents: [],
+          streamingSteerNotes: [],
+          streamingStartedAt: null,
+          detachStreamFn: null,
+        };
+      });
+      get().pushToast("info", "已停止当前后台任务，可在下方随时从断点继续");
+      void get().refreshSessionData(sessionId);
+      void get().refreshGlobalBadges();
+    },
+
+    onDone: (payload) => {
+      set((s) => {
+        const nextMap = { ...s.activeRunsBySession };
+        delete nextMap[sessionId];
+        if (s.currentSessionId !== sessionId) return { activeRunsBySession: nextMap };
+        return {
+          activeRunsBySession: nextMap,
+          isStreaming: false,
+          streamingText: "",
+          streamingRunId: null,
+          streamingEvents: [],
+          streamingSteerNotes: [],
+          streamingStartedAt: null,
+          detachStreamFn: null,
+          selectedRunId: payload.run_id || s.selectedRunId,
+          selectedDagRunId: payload.dag_run_id || s.selectedDagRunId,
+          interruptedRun: null,
+        };
+      });
+      if (payload.pending_approvals && payload.pending_approvals.length > 0) {
+        get().pushToast(
+          "warning",
+          `有 ${payload.pending_approvals.length} 项敏感操作等待你的确认`
+        );
+      }
+      void get().refreshSessionData(sessionId);
+      void get().loadSessions();
+      void get().refreshGlobalBadges();
+    },
+
+    onError: (message, meta) => {
+      const isTransport = Boolean(meta?.isTransportError);
+      set((s) => {
+        if (s.currentSessionId !== sessionId) return s;
+        return {
+          isStreaming: false,
+          streamingText: "",
+          streamingRunId: null,
+          streamingSteerNotes: [],
+          streamingStartedAt: null,
+          detachStreamFn: null,
+        };
+      });
+
+      // F1: 传输层断连改用有界指数退避重连，防止后端不可达时死循环刷屏
+      if (isTransport) {
+        if (wsReconnectAttempts < MAX_WS_RECONNECT_ATTEMPTS) {
+          wsReconnectAttempts += 1;
+          const delayMs = 1500 * 2 ** (wsReconnectAttempts - 1);
+          if (wsReconnectAttempts === 1) {
+            get().pushToast("warning", message);
+          }
+          clearWsReconnectTimer();
+          wsReconnectTimer = window.setTimeout(() => {
+            wsReconnectTimer = null;
+            if (get().currentSessionId === sessionId) {
+              void get().refreshSessionData(sessionId);
+            }
+          }, delayMs);
+        } else {
+          get().pushToast("error", "实时连接多次重连失败，请检查本地后端服务后手动刷新页面");
+        }
+        return;
+      }
+
+      wsReconnectAttempts = 0;
+      clearWsReconnectTimer();
+      get().pushToast("error", message);
+      void get().refreshSessionData(sessionId);
+      void get().refreshGlobalBadges();
+    },
+  });
+
   return {
     theme: initialTheme,
     sidebarOpen: true,
-    inspectorOpen: false, // Codex 极简理念：右侧透明详情默认完全收起，按需滑出
+    inspectorOpen: false,
     inspectorTab: "timeline",
     settingsOpen: false,
     settingsTab: "memory",
@@ -219,6 +512,7 @@ export const useLucidStore = create<LucidState>((set, get) => {
     health: null,
     pendingApprovals: [],
     pendingConflictsCount: 0,
+    activeRunsBySession: {},
 
     sessions: [],
     loadingSessions: false,
@@ -227,6 +521,7 @@ export const useLucidStore = create<LucidState>((set, get) => {
     events: [],
     dags: [],
     sessionApprovals: [],
+    interruptedRun: null,
     loadingSessionData: false,
 
     selectedRunId: null,
@@ -238,8 +533,9 @@ export const useLucidStore = create<LucidState>((set, get) => {
     streamingText: "",
     streamingRunId: null,
     streamingEvents: [],
+    streamingSteerNotes: [],
     streamingStartedAt: null,
-    abortStreamFn: null,
+    detachStreamFn: null,
 
     toasts: [],
 
@@ -285,11 +581,12 @@ export const useLucidStore = create<LucidState>((set, get) => {
 
     initApp: async () => {
       try {
-        const [health, sessions, pendingApprovals, conflicts] = await Promise.all([
+        const [health, sessions, pendingApprovals, conflicts, runs] = await Promise.all([
           lucidApi.getHealth().catch(() => null),
           lucidApi.listSessions().catch(() => []),
           lucidApi.listApprovals({ status: "pending" }).catch(() => []),
           lucidApi.listConflicts().catch(() => []),
+          lucidApi.listRuns({ limit: 50 }).catch(() => []),
         ]);
 
         set({
@@ -297,6 +594,7 @@ export const useLucidStore = create<LucidState>((set, get) => {
           sessions,
           pendingApprovals,
           pendingConflictsCount: conflicts.length,
+          activeRunsBySession: indexRunsBySession(runs),
         });
 
         if (sessions.length > 0) {
@@ -310,15 +608,17 @@ export const useLucidStore = create<LucidState>((set, get) => {
     },
 
     refreshGlobalBadges: async () => {
-      const [health, pendingApprovals, conflicts] = await Promise.all([
+      const [health, pendingApprovals, conflicts, runs] = await Promise.all([
         lucidApi.getHealth().catch(() => get().health),
         lucidApi.listApprovals({ status: "pending" }).catch(() => get().pendingApprovals),
         lucidApi.listConflicts().catch(() => null),
+        lucidApi.listRuns({ limit: 50 }).catch(() => null),
       ]);
       set((s) => ({
         health,
         pendingApprovals,
         pendingConflictsCount: conflicts ? conflicts.length : s.pendingConflictsCount,
+        activeRunsBySession: runs ? indexRunsBySession(runs) : s.activeRunsBySession,
       }));
     },
 
@@ -336,19 +636,22 @@ export const useLucidStore = create<LucidState>((set, get) => {
     },
 
     selectSession: async (sessionId) => {
-      if (get().isStreaming) {
-        get().abortStreaming();
-      }
+      // 切换会话时仅断开前端旧订阅并重置退避计数，绝不取消正在后台执行的长任务！
+      wsReconnectAttempts = 0;
+      clearWsReconnectTimer();
+      get().detachStreaming();
       set({
         currentSessionId: sessionId,
         settingsOpen: false,
         selectedNodeFilter: null,
         selectedArtifactId: null,
+        interruptedRun: null,
       });
       await get().refreshSessionData(sessionId);
     },
 
     createSession: async (title = "新对话") => {
+      get().detachStreaming();
       try {
         const created = await lucidApi.createSession(title);
         set((s) => ({
@@ -360,6 +663,7 @@ export const useLucidStore = create<LucidState>((set, get) => {
           events: [],
           dags: [],
           sessionApprovals: [],
+          interruptedRun: null,
           selectedRunId: null,
           selectedDagRunId: null,
           selectedArtifactId: null,
@@ -374,9 +678,16 @@ export const useLucidStore = create<LucidState>((set, get) => {
 
     deleteSession: async (sessionId) => {
       try {
+        if (get().currentSessionId === sessionId) {
+          get().detachStreaming();
+        }
         await lucidApi.deleteSession(sessionId);
         const remaining = get().sessions.filter((s) => s.session_id !== sessionId);
-        set({ sessions: remaining });
+        set((s) => {
+          const nextMap = { ...s.activeRunsBySession };
+          delete nextMap[sessionId];
+          return { sessions: remaining, activeRunsBySession: nextMap };
+        });
         if (get().currentSessionId === sessionId) {
           if (remaining.length > 0) {
             await get().selectSession(remaining[0].session_id);
@@ -395,12 +706,13 @@ export const useLucidStore = create<LucidState>((set, get) => {
       if (!sessionId) return;
       set({ loadingSessionData: true });
       try {
-        const [messages, events, dags, sessionApprovals, pendingApprovals, conflicts] =
+        const [messages, events, dags, sessionApprovals, sessionRuns, pendingApprovals, conflicts] =
           await Promise.all([
             lucidApi.getMessages(sessionId),
             lucidApi.getSessionEvents(sessionId, 500),
             lucidApi.listDags(sessionId).catch(() => []),
             lucidApi.listApprovals({ session_id: sessionId }).catch(() => []),
+            lucidApi.listRuns({ session_id: sessionId, limit: 10 }).catch(() => []),
             lucidApi.listApprovals({ status: "pending" }).catch(() => []),
             lucidApi.listConflicts().catch(() => []),
           ]);
@@ -418,21 +730,67 @@ export const useLucidStore = create<LucidState>((set, get) => {
           latestDagId = dags.length > 0 ? dags[0].dag_run_id : null;
         }
 
-        set({
-          messages,
-          events,
-          dags,
-          sessionApprovals,
-          pendingApprovals,
-          pendingConflictsCount: conflicts.length,
-          selectedRunId: latestRunId,
-          selectedDagRunId: latestDagId,
-          loadingSessionData: false,
+        const latestRun = sessionRuns[0] ?? null;
+        const runningRun = sessionRuns.find(
+          (r) => r.status === "running" || r.status === "queued"
+        );
+        const resumableRun =
+          !runningRun &&
+          latestRun &&
+          (latestRun.status === "paused_interrupted" ||
+            latestRun.status === "cancelled" ||
+            latestRun.status === "failed")
+            ? latestRun
+            : null;
+
+        set((s) => {
+          const nextMap = { ...s.activeRunsBySession };
+          if (runningRun) {
+            nextMap[sessionId] = runningRun;
+          } else if (resumableRun?.status === "paused_interrupted") {
+            nextMap[sessionId] = resumableRun;
+          } else {
+            delete nextMap[sessionId];
+          }
+          return {
+            messages,
+            events,
+            dags,
+            sessionApprovals,
+            pendingApprovals,
+            pendingConflictsCount: conflicts.length,
+            activeRunsBySession: nextMap,
+            interruptedRun: resumableRun,
+            selectedRunId: latestRunId,
+            selectedDagRunId: latestDagId,
+            loadingSessionData: false,
+          };
         });
+
+        // 若该会话当前有正在后台跑的任务，且前端尚未附着监听，自动无缝重连！
+        if (runningRun && !get().detachStreamFn) {
+          get().attachToRun(sessionId, runningRun.run_id, runningRun);
+        }
       } catch (err) {
         set({ loadingSessionData: false });
         get().pushToast("error", err instanceof Error ? err.message : "刷新会话失败");
       }
+    },
+
+    attachToRun: (sessionId, runId, seedRun) => {
+      get().detachStreaming();
+      const startedMs = seedRun?.started_at ? new Date(seedRun.started_at).getTime() : Date.now();
+      set({
+        isStreaming: true,
+        streamingRunId: runId ?? seedRun?.run_id ?? null,
+        streamingText: seedRun?.partial_reply ?? "",
+        streamingEvents: [],
+        streamingSteerNotes: seedRun?.steer_notes ?? [],
+        streamingStartedAt: Number.isNaN(startedMs) ? Date.now() : startedMs,
+        interruptedRun: null,
+      });
+      const detach = attachRunOverWebSocket(sessionId, runId, buildStreamCallbacks(sessionId));
+      set({ detachStreamFn: detach });
     },
 
     sendMessage: async (rawContent, attachments = []) => {
@@ -459,109 +817,85 @@ export const useLucidStore = create<LucidState>((set, get) => {
         streamingText: "",
         streamingRunId: null,
         streamingEvents: [],
+        streamingSteerNotes: [],
         streamingStartedAt: Date.now(),
         selectedNodeFilter: null,
+        interruptedRun: null,
       }));
 
-      const scheduleLiveDagFetch = (sid: string, maybeDagId?: string | null) => {
-        if (dagRefreshTimer) window.clearTimeout(dagRefreshTimer);
-        dagRefreshTimer = window.setTimeout(() => {
-          void lucidApi
-            .listDags(sid)
-            .then((dags) => {
-              if (get().currentSessionId !== sid) return;
-              const targetDagId = maybeDagId || dags[0]?.dag_run_id || get().selectedDagRunId;
-              set({ dags, selectedDagRunId: targetDagId ?? null });
-            })
-            .catch(() => {});
-        }, 180);
-      };
-
-      // 始终使用后端智能 `auto` 编排，让 AI 内部自动决定直连还是并发 DAG
-      const abortFn = streamChatOverWebSocket(sessionId, payloadContent, "auto", {
-        onEvent: (event) => {
-          set((s) => {
-            const exists = s.streamingEvents.some((e) => e.event_id === event.event_id);
-            const nextStreamingEvents = exists ? s.streamingEvents : [...s.streamingEvents, event];
-            const nextAllEvents = s.events.some((e) => e.event_id === event.event_id)
-              ? s.events
-              : [...s.events, event];
-            return {
-              streamingRunId: event.run_id || s.streamingRunId,
-              selectedRunId: event.run_id || s.selectedRunId,
-              streamingEvents: nextStreamingEvents,
-              events: nextAllEvents,
-            };
-          });
-
-          if (
-            event.event_type === "dag_plan_created" ||
-            event.event_type === "dag_node_started" ||
-            event.event_type === "dag_node_completed" ||
-            event.event_type === "dag_replanned"
-          ) {
-            const dagId = (event.payload?.dag_run_id as string | undefined) ?? null;
-            scheduleLiveDagFetch(sessionId!, dagId);
-          }
-
-          if (event.event_type === "approval_required") {
-            void get().refreshGlobalBadges();
-          }
-        },
-
-        onToken: (delta, runId) => {
-          set((s) => ({
-            streamingText: s.streamingText + delta,
-            streamingRunId: runId || s.streamingRunId,
-            selectedRunId: runId || s.selectedRunId,
-          }));
-        },
-
-        onDone: (payload) => {
-          set({
-            isStreaming: false,
-            streamingText: "",
-            streamingRunId: null,
-            streamingEvents: [],
-            streamingStartedAt: null,
-            abortStreamFn: null,
-            selectedRunId: payload.run_id || get().selectedRunId,
-            selectedDagRunId: payload.dag_run_id || get().selectedDagRunId,
-          });
-          if (payload.pending_approvals && payload.pending_approvals.length > 0) {
-            get().pushToast(
-              "warning",
-              `有 ${payload.pending_approvals.length} 项敏感操作等待你的确认`
-            );
-          }
-          void get().refreshSessionData(sessionId!);
-          void get().loadSessions();
-        },
-
-        onError: (message) => {
-          set({
-            isStreaming: false,
-            streamingText: "",
-            streamingRunId: null,
-            streamingStartedAt: null,
-            abortStreamFn: null,
-          });
-          get().pushToast("error", message);
-          void get().refreshSessionData(sessionId!);
-        },
-      });
-
-      set({ abortStreamFn: abortFn });
+      const detach = streamChatOverWebSocket(
+        sessionId,
+        payloadContent,
+        "auto",
+        buildStreamCallbacks(sessionId)
+      );
+      set({ detachStreamFn: detach });
     },
 
-    abortStreaming: () => {
-      const fn = get().abortStreamFn;
+    detachStreaming: () => {
+      clearWsReconnectTimer();
+      const fn = get().detachStreamFn;
       if (fn) fn();
       set({
         isStreaming: false,
-        abortStreamFn: null,
+        streamingText: "",
+        streamingRunId: null,
+        streamingEvents: [],
+        streamingSteerNotes: [],
         streamingStartedAt: null,
+        detachStreamFn: null,
       });
+    },
+
+    cancelCurrentRun: async () => {
+      const runId = get().streamingRunId;
+      const sessionId = get().currentSessionId;
+      if (!runId) {
+        get().detachStreaming();
+        return;
+      }
+      try {
+        await lucidApi.cancelRun(runId);
+      } catch (err) {
+        get().pushToast("error", err instanceof Error ? err.message : "停止任务失败");
+      } finally {
+        if (get().currentSessionId === sessionId) {
+          get().detachStreaming();
+          void get().refreshSessionData(sessionId ?? undefined);
+          void get().refreshGlobalBadges();
+        }
+      }
+    },
+
+    steerCurrentRun: async (instruction) => {
+      const runId = get().streamingRunId;
+      const text = instruction.trim();
+      if (!runId || !text) return;
+      try {
+        const updated = await lucidApi.steerRun(runId, text);
+        set({ streamingSteerNotes: updated.steer_notes });
+        get().pushToast("success", "已追加引导指令，将自动融入后续步骤与汇总");
+      } catch (err) {
+        get().pushToast("error", err instanceof Error ? err.message : "追加引导失败");
+      }
+    },
+
+    resumeInterruptedRun: async (runId, note = "") => {
+      const sessionId = get().currentSessionId;
+      if (!sessionId) return;
+      try {
+        const resumed = await lucidApi.resumeRun(runId, note);
+        get().pushToast(
+          "info",
+          resumed.dag_run_id
+            ? "已从持久化协作断点续跑，已完成节点自动跳过"
+            : "已重新启动并续跑任务"
+        );
+        get().attachToRun(sessionId, resumed.run_id, resumed);
+        void get().refreshGlobalBadges();
+      } catch (err) {
+        get().pushToast("error", err instanceof Error ? err.message : "断点续跑失败");
+      }
     },
 
     inspectRun: (runId, preferredTab) => {

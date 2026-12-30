@@ -181,6 +181,24 @@ export interface MemoryStatsDTO {
   embedding_enabled: boolean;
 }
 
+export interface MemoryAuditFinding {
+  finding_id: string;
+  kind: "stale_snapshot" | "duplicate_key" | "cross_key_conflict" | "profile_conflict";
+  severity: "high" | "medium" | "low";
+  title: string;
+  detail: string;
+  fact_ids: string[];
+  suggested_action: "delete_fact" | "review_conflict" | "merge_or_delete";
+  recommended_delete_id?: string | null;
+}
+
+export interface MemoryAuditReport {
+  checked_facts: number;
+  profile_chars: number;
+  findings: MemoryAuditFinding[];
+  summary: string;
+}
+
 /* ---------- Phase 4A 动态 DAG ---------- */
 
 export type NodeStatus =
@@ -406,4 +424,42 @@ export interface UploadedFileDTO {
   preview: string;
   inline_excerpt: string;
   download_url: string;
+}
+
+/* ---------- Phase 5B 后台长任务运行态 ---------- */
+
+export type RunStatus =
+  | "queued"
+  | "running"
+  | "waiting_approval"
+  | "paused_interrupted"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface SteerNote {
+  note_id: string;
+  content: string;
+  created_at: string;
+}
+
+export interface RunRecord {
+  run_id: string;
+  session_id: string;
+  status: RunStatus;
+  prompt: string;
+  execution_mode: ExecutionMode;
+  dag_run_id?: string | null;
+  progress_summary: string;
+  partial_reply: string;
+  final_reply: string;
+  error_message?: string | null;
+  steer_notes: SteerNote[];
+  pending_approvals: string[];
+  duration_ms?: number | null;
+  heartbeat_at: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  created_at: string;
+  updated_at: string;
 }

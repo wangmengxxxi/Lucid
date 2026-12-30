@@ -19,26 +19,38 @@ import type {
   LucidEvent,
   MCPServerConfigInput,
   MCPServerStatus,
+  MemoryAuditReport,
   MemoryStatsDTO,
   ProfileDTO,
+  RunRecord,
+  RunStatus,
   ScheduledTaskItem,
   SessionInfo,
   SessionType,
   SkillDetail,
   SkillMeta,
+  SteerNote,
   ToolMetricsReport,
   UploadedFileDTO,
 } from "../types/lucid";
 
 const API_BASE = "/api";
+const API_TOKEN =
+  ((import.meta as unknown as { env?: Record<string, string | undefined> }).env
+    ?.VITE_LUCID_API_TOKEN ?? "").trim();
+
+function buildAuthHeaders(): Record<string, string> {
+  return API_TOKEN ? { Authorization: `Bearer ${API_TOKEN}` } : {};
+}
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(`${API_BASE}${path}`, {
+    ...init,
     headers: {
       "Content-Type": "application/json",
+      ...buildAuthHeaders(),
       ...(init?.headers ?? {}),
     },
-    ...init,
   });
   let body: ApiResponse<T> | null = null;
   try {
@@ -110,6 +122,7 @@ export const lucidApi = {
 
   // Memories (L2 / L3 / L4 / Conflicts / Artifacts)
   getMemoryStats: () => request<MemoryStatsDTO>("/memories/stats"),
+  auditMemories: () => request<MemoryAuditReport>("/memories/audit"),
   getProfile: () => request<ProfileDTO>("/memories/profile"),
   updateProfile: (content: string) =>
     request<ProfileDTO>("/memories/profile", {
@@ -170,9 +183,9 @@ export const lucidApi = {
     request<ArtifactMeta[]>(
       `/memories/artifacts${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ""}`
     ),
-  readArtifact: (artifactId: string, startLine = 1, endLine = 260) =>
+  readArtifact: (artifactId: string, startLine = 1, endLine = 400, maxChars = 40000) =>
     request<ArtifactReadResult>(
-      `/memories/artifacts/${encodeURIComponent(artifactId)}?start_line=${startLine}&end_line=${endLine}`
+      `/memories/artifacts/${encodeURIComponent(artifactId)}?start_line=${startLine}&end_line=${endLine}&max_chars=${maxChars}`
     ),
   pinArtifact: (artifactId: string, pinned: boolean) =>
     request<ArtifactMeta>(
@@ -245,6 +258,7 @@ export const lucidApi = {
     formData.append("session_id", sessionId);
     const resp = await fetch(`${API_BASE}/files/upload`, {
       method: "POST",
+      headers: buildAuthHeaders(),
       body: formData,
     });
     let body: ApiResponse<UploadedFileDTO> | null = null;
@@ -258,52 +272,93 @@ export const lucidApi = {
     }
     return body.data;
   },
+
+  // Background Long-Running Tasks (Phase 5B)
+  listRuns: (params?: { session_id?: string; status?: RunStatus; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.session_id) qs.set("session_id", params.session_id);
+    if (params?.status) qs.set("status", params.status);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<RunRecord[]>(`/runs${suffix}`);
+  },
+  getRun: (runId: string) => request<RunRecord>(`/runs/${encodeURIComponent(runId)}`),
+  cancelRun: (runId: string) =>
+    request<RunRecord>(`/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
+  steerRun: (runId: string, instruction: string) =>
+    request<RunRecord>(`/runs/${encodeURIComponent(runId)}/steer`, {
+      method: "POST",
+      body: JSON.stringify({ instruction }),
+    }),
+  resumeRun: (runId: string, note = "") =>
+    request<RunRecord>(`/runs/${encodeURIComponent(runId)}/resume`, {
+      method: "POST",
+      body: JSON.stringify({ note }),
+    }),
 };
 
 export interface StreamChatCallbacks {
+  onRunStarted?: (run: RunRecord) => void;
+  onRunSnapshot?: (run: RunRecord, events: LucidEvent[]) => void;
   onEvent: (event: LucidEvent) => void;
   onToken: (delta: string, runId: string) => void;
+  onSteer?: (note: SteerNote, runId: string) => void;
+  onCancelled?: (payload: { run_id: string; partial_reply: string }) => void;
+  onIdle?: () => void;
   onDone: (payload: {
     run_id: string;
     reply: string;
     dag_run_id?: string | null;
     pending_approvals?: string[];
   }) => void;
-  onError: (message: string) => void;
+  onError: (message: string, meta?: { isTransportError?: boolean }) => void;
 }
 
-/** 建立单轮或复用会话级 WebSocket 流式连接并发送对话请求 */
-export function streamChatOverWebSocket(
+function openRunWebSocket(
   sessionId: string,
-  content: string,
-  executionMode: ExecutionMode,
+  initialFrame: Record<string, unknown>,
   callbacks: StreamChatCallbacks
 ): () => void {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const wsUrl = `${proto}//${window.location.host}/api/ws/${encodeURIComponent(sessionId)}`;
+  const tokenSuffix = API_TOKEN ? `?token=${encodeURIComponent(API_TOKEN)}` : "";
+  const wsUrl = `${proto}//${window.location.host}/api/ws/${encodeURIComponent(sessionId)}${tokenSuffix}`;
   const ws = new WebSocket(wsUrl);
-  let closedByDone = false;
+  let detachedOrFinished = false;
 
   ws.onopen = () => {
-    ws.send(
-      JSON.stringify({
-        type: "chat",
-        content,
-        execution_mode: executionMode,
-      })
-    );
+    ws.send(JSON.stringify(initialFrame));
   };
 
   ws.onmessage = (ev) => {
     try {
       const frame = JSON.parse(ev.data as string) as Record<string, unknown>;
       const kind = frame.type;
-      if (kind === "event" && frame.data) {
+      if (kind === "run_started" && frame.run) {
+        callbacks.onRunStarted?.(frame.run as RunRecord);
+      } else if (kind === "run_snapshot" && frame.run) {
+        callbacks.onRunSnapshot?.(
+          frame.run as RunRecord,
+          (frame.events as LucidEvent[] | undefined) ?? []
+        );
+      } else if (kind === "idle") {
+        detachedOrFinished = true;
+        callbacks.onIdle?.();
+        ws.close();
+      } else if (kind === "event" && frame.data) {
         callbacks.onEvent(frame.data as LucidEvent);
       } else if (kind === "token") {
         callbacks.onToken(String(frame.delta ?? ""), String(frame.run_id ?? ""));
+      } else if (kind === "steer" && frame.note) {
+        callbacks.onSteer?.(frame.note as SteerNote, String(frame.run_id ?? ""));
+      } else if (kind === "cancelled") {
+        detachedOrFinished = true;
+        callbacks.onCancelled?.({
+          run_id: String(frame.run_id ?? ""),
+          partial_reply: String(frame.partial_reply ?? ""),
+        });
+        ws.close();
       } else if (kind === "done") {
-        closedByDone = true;
+        detachedOrFinished = true;
         callbacks.onDone({
           run_id: String(frame.run_id ?? ""),
           reply: String(frame.reply ?? ""),
@@ -312,8 +367,10 @@ export function streamChatOverWebSocket(
         });
         ws.close();
       } else if (kind === "error") {
-        closedByDone = true;
-        callbacks.onError(String(frame.message ?? "WebSocket 对话失败"));
+        detachedOrFinished = true;
+        callbacks.onError(String(frame.message ?? "WebSocket 对话失败"), {
+          isTransportError: false,
+        });
         ws.close();
       }
     } catch {
@@ -322,21 +379,56 @@ export function streamChatOverWebSocket(
   };
 
   ws.onerror = () => {
-    if (!closedByDone) {
-      callbacks.onError("无法连接本地 Lucid 后端 WebSocket，请确认 127.0.0.1:8765 已启动。");
+    // F1: 置位防止随后触发的 onclose 二次回调 onError 造成双弹窗与双刷新
+    if (!detachedOrFinished) {
+      detachedOrFinished = true;
+      callbacks.onError("无法连接本地 Lucid 后端 WebSocket，请确认 127.0.0.1:8765 已启动。", {
+        isTransportError: true,
+      });
     }
   };
 
   ws.onclose = () => {
-    if (!closedByDone) {
-      callbacks.onError("WebSocket 连接意外断开。");
+    if (!detachedOrFinished) {
+      detachedOrFinished = true;
+      // 后端任务仍在运行，通知上层按指数退避重连
+      callbacks.onError("实时订阅连接已断开（后台任务不受影响，正在尝试自动重连…）", {
+        isTransportError: true,
+      });
     }
   };
 
   return () => {
-    closedByDone = true;
+    detachedOrFinished = true;
     if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
       ws.close();
     }
   };
+}
+
+/** 提交对话至后台 RunManager 并实时订阅流式帧（返回仅断开前端订阅的 detach 函数，不杀死后台任务） */
+export function streamChatOverWebSocket(
+  sessionId: string,
+  content: string,
+  executionMode: ExecutionMode,
+  callbacks: StreamChatCallbacks
+): () => void {
+  return openRunWebSocket(
+    sessionId,
+    { type: "chat", content, execution_mode: executionMode },
+    callbacks
+  );
+}
+
+/** 断线重连 / 切回会话 / 断点续跑后，无缝接管正在后台运行的长任务流 */
+export function attachRunOverWebSocket(
+  sessionId: string,
+  runId: string | undefined,
+  callbacks: StreamChatCallbacks
+): () => void {
+  return openRunWebSocket(
+    sessionId,
+    runId ? { type: "attach", run_id: runId } : { type: "attach" },
+    callbacks
+  );
 }
