@@ -1,7 +1,7 @@
 """Lucid 内置示例 MCP Server #1：联网搜索与网页正文提取（基于官方 FastMCP）。
 
-运行方式：由 Lucid MCPManager 通过 stdio 子进程拉起，仅接收显式放行的 TAVILY_API_KEY。
-当未配置 TAVILY_API_KEY 时，自动回退到免密钥的 DuckDuckGo HTML 检索接口。
+运行方式：由 Lucid MCPManager 通过 stdio 子进程拉起，仅接收显式放行的搜索 API Key。
+优先级：Tavily (TAVILY_API_KEY) -> 博查 Bocha (BOCHA_API_KEY，国内直连中文强) -> Brave Search (BRAVE_API_KEY) -> DuckDuckGo HTML 免密钥回退。
 """
 
 from html import unescape
@@ -44,14 +44,17 @@ def _unwrap_ddg_url(href: str) -> str:
 
 @mcp.tool()
 async def web_search(query: str, max_results: int = 5) -> str:
-    """联网搜索资料，返回标题、摘要与链接。支持 Tavily（配置 TAVILY_API_KEY 时）或默认 DuckDuckGo 检索。"""
+    """联网搜索资料，返回标题、摘要与链接。支持 Tavily / 博查 Bocha / Brave Search API 或免密钥回退检索。"""
     q = query.strip()
     if not q:
         return "搜索失败：query 不能为空。"
     limit = max(1, min(max_results, 10))
     tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
+    bocha_key = os.getenv("BOCHA_API_KEY", "").strip()
+    brave_key = os.getenv("BRAVE_API_KEY", "").strip()
 
     async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        # 1. Tavily AI Search API（每月 1000 次免费额度，专为 Agent 优化）
         if tavily_key:
             resp = await client.post(
                 "https://api.tavily.com/search",
@@ -71,7 +74,50 @@ async def web_search(query: str, max_results: int = 5) -> str:
                 )
             return "\n".join(lines)
 
-        # 免密钥回退：DuckDuckGo HTML 接口
+        # 2. 博查 Bocha Web Search API（国内直连稳定、中文检索效果好）
+        if bocha_key:
+            resp = await client.post(
+                "https://api.bochaai.com/v1/web-search",
+                headers={"Authorization": f"Bearer {bocha_key}"},
+                json={"query": q, "count": limit, "summary": True},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            items = ((data.get("data") or {}).get("webPages") or {}).get("value") or []
+            if not items:
+                return f"未搜索到与 `{q}` 相关的结果。"
+            lines = [f"【博查搜索结果：{q}】"]
+            for idx, item in enumerate(items[:limit], 1):
+                snippet = item.get("summary") or item.get("snippet") or ""
+                lines.append(
+                    f"{idx}. {item.get('name', '无标题')}\n"
+                    f"   URL: {item.get('url', '')}\n"
+                    f"   摘要: {str(snippet)[:300]}"
+                )
+            return "\n".join(lines)
+
+        # 3. Brave Search API
+        if brave_key:
+            resp = await client.get(
+                "https://api.search.brave.com/res/v1/web/search",
+                headers={"X-Subscription-Token": brave_key, "Accept": "application/json"},
+                params={"q": q, "count": limit},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            items = (data.get("web") or {}).get("results") or []
+            if not items:
+                return f"未搜索到与 `{q}` 相关的结果。"
+            lines = [f"【Brave 搜索结果：{q}】"]
+            for idx, item in enumerate(items[:limit], 1):
+                lines.append(
+                    f"{idx}. {item.get('title', '无标题')}\n"
+                    f"   URL: {item.get('url', '')}\n"
+                    f"   摘要: {str(item.get('description', ''))[:300]}"
+                )
+            return "\n".join(lines)
+
+        # 4. 免密钥回退：DuckDuckGo HTML 接口（易受上游反爬/限流影响）
         resp = await client.get(
             "https://html.duckduckgo.com/html/",
             params={"q": q},
@@ -83,7 +129,11 @@ async def web_search(query: str, max_results: int = 5) -> str:
         snippets = _DDG_SNIPPET_RE.findall(html)
 
         if not links:
-            return f"未检索到与 `{q}` 直接匹配的网页结果（可能触发检索站点频率限制，可配置 TAVILY_API_KEY 获得稳定结果）。"
+            return (
+                f"未检索到与 `{q}` 直接匹配的网页结果（当前未配置搜索 API Key，"
+                f"免密钥 DuckDuckGo 接口返回状态 HTTP {resp.status_code} 且触发上游防爬/频控。"
+                f"请在 backend/.env 中任选配置 TAVILY_API_KEY、BOCHA_API_KEY 或 BRAVE_API_KEY 后重载 MCP 即可稳定检索）。"
+            )
 
         lines = [f"【网页搜索结果：{q}】"]
         for idx, (href, title_html) in enumerate(links[:limit], 1):

@@ -32,18 +32,51 @@ _MINIMAL_OS_ENV_KEYS = (
 )
 
 
+def _load_dotenv_map() -> dict[str, str]:
+    """轻量解析 backend/.env 作为占位符回退源（不修改全局 os.environ，且严格只按 cfg.env 白名单按需注入）。"""
+    env_file = _BACKEND_DIR / ".env"
+    if not env_file.is_file():
+        return {}
+    result: dict[str, str] = {}
+    try:
+        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            key = k.strip()
+            val = v.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            if key:
+                result[key] = val
+    except OSError:
+        return {}
+    return result
+
+
+def _effective_host_env(host_env: Optional[Mapping[str, str]]) -> Mapping[str, str]:
+    if host_env is not None:
+        return host_env
+    merged = _load_dotenv_map()
+    merged.update(os.environ)
+    return merged
+
+
 def default_mcp_configs(paths: WorkspacePaths) -> list[MCPServerConfig]:
     """首次启动时写入 workspace/mcp_servers.json 的开箱即用本地 MCP 配置清单。"""
     return [
         MCPServerConfig(
             name="web_search",
             enabled=True,
-            description="联网搜索与网页正文提取（支持 Tavily 或内置免密钥网页检索/抓取）",
+            description="联网搜索与网页正文提取（支持 Tavily / 博查 Bocha / Brave Search API 或免密钥回退）",
             transport=MCPTransport.STDIO,
             command="${PYTHON}",
             args=["${BACKEND_DIR}/mcp_servers/web_search_mcp.py"],
             env={
                 "TAVILY_API_KEY": "${TAVILY_API_KEY}",
+                "BOCHA_API_KEY": "${BOCHA_API_KEY}",
+                "BRAVE_API_KEY": "${BRAVE_API_KEY}",
             },
             timeout_sec=30,
             max_result_chars=12000,
@@ -162,7 +195,7 @@ def resolve_command_and_args(
     host_env: Optional[Mapping[str, str]] = None,
 ) -> tuple[str, list[str], Optional[str]]:
     """解析 stdio 命令、参数与工作目录占位符。"""
-    env_src = host_env if host_env is not None else os.environ
+    env_src = _effective_host_env(host_env)
     cmd = _interpolate(cfg.command or "", paths=paths, host_env=env_src)
     args = [_interpolate(a, paths=paths, host_env=env_src) for a in cfg.args]
     cwd = _interpolate(cfg.cwd, paths=paths, host_env=env_src) if cfg.cwd else None
@@ -176,7 +209,7 @@ def resolve_http_endpoint(
     host_env: Optional[Mapping[str, str]] = None,
 ) -> tuple[str, dict[str, str]]:
     """解析 streamable_http 的 URL 与请求头占位符。"""
-    env_src = host_env if host_env is not None else os.environ
+    env_src = _effective_host_env(host_env)
     url = _interpolate(cfg.url or "", paths=paths, host_env=env_src)
     headers = {
         k: _interpolate(v, paths=paths, host_env=env_src)
@@ -196,7 +229,7 @@ def build_scrubbed_env(
     绝不透传宿主机的 LUCID_LLM_API_KEY、LUCID_DATABASE_URL 等无关密钥，
     仅保留运行必需的最小 OS 变量与 cfg.env 中显式声明的键。
     """
-    env_src = host_env if host_env is not None else os.environ
+    env_src = _effective_host_env(host_env)
     scrubbed: dict[str, str] = {}
     for key in _MINIMAL_OS_ENV_KEYS:
         val = env_src.get(key)
