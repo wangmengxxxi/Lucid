@@ -31,6 +31,10 @@ class WorkspacePaths:
         return self.root / "drafts"
 
     @property
+    def artifacts_dir(self) -> Path:
+        return self.root / "artifacts"
+
+    @property
     def profile_path(self) -> Path:
         return self.memory_dir / "profile.md"
 
@@ -51,5 +55,6 @@ class WorkspacePaths:
             self.skills_dir,
             self.logs_dir,
             self.drafts_dir,
+            self.artifacts_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)

@@ -55,6 +55,87 @@ class AppSettings(BaseSettings):
     llm_api_key: str = Field(default="", description="模型 API Key")
     llm_base_url: str = Field(default="", description="可选自定义 Base URL")
 
+    # Phase 3：上下文预算、四级压缩与 Artifact 引用配置
+    context_budget_tokens: int = Field(
+        default=16000, ge=1024, le=200000, description="单轮工作记忆估算 Token 总预算"
+    )
+    context_soft_trigger_turns: int = Field(
+        default=12, ge=2, le=200, description="L2 软阈值异步摘要触发回合数"
+    )
+    context_hard_trigger_turns: int = Field(
+        default=20, ge=2, le=300, description="L3 硬阈值同步裁剪触发回合数"
+    )
+    context_keep_turns: int = Field(
+        default=8, ge=1, le=100, description="滑动窗口保留的最近完整回合数"
+    )
+    context_soft_token_ratio: float = Field(
+        default=0.70, gt=0.2, lt=0.95, description="L2 异步摘要触发的预算水位比例"
+    )
+    context_hard_token_ratio: float = Field(
+        default=0.90, gt=0.3, le=1.0, description="L3 硬阈值同步兜底的预算水位比例"
+    )
+    artifact_offload_chars: int = Field(
+        default=3000, ge=200, le=100000, description="L0 工具输出自动落盘为 Artifact 引用的字符阈值"
+    )
+    tool_fold_after_turns: int = Field(
+        default=2, ge=1, le=50, description="L1 窗口内超过多少轮的旧 ToolMessage 自动视图折叠"
+    )
+    tool_fold_min_chars: int = Field(
+        default=500, ge=100, le=20000, description="L1 视图折叠触发的最小字符数"
+    )
+
+    # Phase 3：可选轻量记忆小模型与 Embedding 配置（留空自动降级，零配置开箱即用）
+    memory_llm_provider: str = Field(default="", description="摘要与提炼专用模型提供商（空则复用主模型）")
+    memory_llm_model: str = Field(default="", description="摘要与提炼专用模型名称（空则复用主模型）")
+    memory_llm_api_key: str = Field(default="", description="摘要与提炼专用模型 API Key（空则复用主模型）")
+    memory_llm_base_url: str = Field(default="", description="摘要与提炼专用模型 Base URL（空则复用主模型）")
+
+    embedding_provider: str = Field(
+        default="", description="Embedding 提供商（如 openai / siliconflow / aliyun / ollama，空则降级为词法检索）"
+    )
+    embedding_model: str = Field(default="", description="Embedding 模型名称（空则自动降级为无向量模式）")
+    embedding_api_key: str = Field(default="", description="Embedding API Key（空则复用主模型 Key 或本地免密）")
+    embedding_base_url: str = Field(default="", description="Embedding 自定义 Base URL")
+    embedding_dimensions: int = Field(default=1024, ge=64, le=4096, description="期望向量维度（可选）")
+
+    # Phase 3：记忆召回门控与后台整合配置
+    memory_recall_top_k: int = Field(default=5, ge=1, le=20, description="每轮前置召回最多注入条数")
+    memory_recall_min_score: float = Field(
+        default=0.22, ge=0.0, le=1.0, description="前置召回相关性最低门控阈值"
+    )
+    memory_auto_consolidate: bool = Field(
+        default=True, description="是否在回合结束后自动执行 L2 异步摘要与后台记忆提炼"
+    )
+
+    # Phase 4A：动态 DAG 多 Agent 编排护栏配置
+    dag_max_nodes: int = Field(default=8, ge=1, le=30, description="单次 DAG 规划允许的最大节点数")
+    dag_max_depth: int = Field(default=4, ge=1, le=10, description="单次 DAG 允许的最大拓扑深度")
+    dag_max_concurrency: int = Field(default=3, ge=1, le=10, description="DAG 子 Agent 最大并行执行数")
+    dag_max_replans: int = Field(default=2, ge=0, le=5, description="单次 DAG 最多允许的局部 Replan 次数")
+    dag_node_max_steps: int = Field(default=6, ge=1, le=20, description="单个子 Agent 节点最大 ReAct 轮数")
+    dag_node_timeout_sec: int = Field(default=90, ge=5, le=600, description="单个子 Agent 节点超时时间（秒）")
+    dag_max_skills_per_node: int = Field(default=2, ge=1, le=5, description="单个子 Agent 节点最多预装的 Skill 数量")
+
+    # Phase 4B：HITL 风险审批门控、主动心跳调度器与桌面通知配置
+    approval_expire_hours: int = Field(
+        default=24, ge=1, le=720, description="待审批动作默认过期小时数（防止过时误点）"
+    )
+    approval_confirm_local_write: bool = Field(
+        default=True, description="是否对 local_write 风险工具同样触发人工审批确认"
+    )
+    scheduler_enabled: bool = Field(
+        default=True, description="是否启动后台主动心跳定时调度协程"
+    )
+    scheduler_poll_interval_sec: int = Field(
+        default=15, ge=1, le=3600, description="心跳调度器巡检间隔（秒）"
+    )
+    scheduler_default_misfire_grace_sec: int = Field(
+        default=300, ge=10, le=86400, description="默认离线宽限时间（秒），超出后按 misfire_policy 处理"
+    )
+    desktop_notifications_enabled: bool = Field(
+        default=True, description="是否启用 Windows 原生桌面通知（winotify）"
+    )
+
     # 本地前端与桌面客户端 CORS 白名单（支持逗号分隔或 JSON 数组）
     cors_origins: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: [
@@ -92,6 +173,12 @@ class AppSettings(BaseSettings):
     def _validate_pool_bounds(self) -> "AppSettings":
         if self.db_pool_min_size > self.db_pool_max_size:
             raise ValueError("db_pool_min_size 不能大于 db_pool_max_size")
+        if self.context_keep_turns > self.context_soft_trigger_turns:
+            raise ValueError("context_keep_turns 不能大于 context_soft_trigger_turns")
+        if self.context_soft_trigger_turns > self.context_hard_trigger_turns:
+            raise ValueError("context_soft_trigger_turns 不能大于 context_hard_trigger_turns")
+        if self.context_soft_token_ratio >= self.context_hard_token_ratio:
+            raise ValueError("context_soft_token_ratio 必须小于 context_hard_token_ratio")
         return self
 
     def masked_database_url(self) -> str:
