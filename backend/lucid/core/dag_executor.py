@@ -143,6 +143,7 @@ class DAGOrchestrator:
         memory_scope: Optional[str] = None,
         predefined_plan: Optional[TaskPlan] = None,
         steer_notes: Optional[list[str]] = None,
+        workspace_path: Optional[str] = None,
     ) -> DAGRunRecord:
         """端到端规划（或执行预定义计划）并并发推进整个 DAG，实时落盘轨迹与发射透明事件。"""
         t_start = time.perf_counter()
@@ -223,6 +224,7 @@ class DAGOrchestrator:
             memory_scope=memory_scope,
             t_start=t_start,
             steer_notes=steer_notes,
+            workspace_path=workspace_path,
         )
         return record
 
@@ -232,6 +234,8 @@ class DAGOrchestrator:
         dag_run_id: str,
         recorder: Optional[RunEventRecorder] = None,
         steer_notes: Optional[list[str]] = None,
+        memory_scope: Optional[str] = None,
+        workspace_path: Optional[str] = None,
     ) -> Optional[DAGRunRecord]:
         """从中断/失败的持久化 DAG 快照断点续跑：保留所有已完成节点的黑板与产物，仅重跑未完成分支。"""
         record = await self._store.get(dag_run_id)
@@ -273,10 +277,11 @@ class DAGOrchestrator:
             record=record,
             recorder=recorder,
             recalled_memory="",
-            memory_scope=None,
+            memory_scope=memory_scope,
             t_start=t_start,
             base_duration_ms=record.duration_ms or 0,
             steer_notes=steer_notes,
+            workspace_path=workspace_path,
         )
         return record
 
@@ -290,6 +295,8 @@ class DAGOrchestrator:
         exec_status: str = "ok",
         final_args: Optional[dict[str, Any]] = None,
         tool_output: str = "",
+        memory_scope: Optional[str] = None,
+        workspace_path: Optional[str] = None,
         recorder: Optional[RunEventRecorder] = None,
     ) -> Optional[DAGRunRecord]:
         """从 PG 持久化快照恢复处于 waiting_approval 的 DAG 节点并继续推进全部剩余下游分支。"""
@@ -348,9 +355,10 @@ class DAGOrchestrator:
             record=record,
             recorder=recorder,
             recalled_memory="",
-            memory_scope=None,
+            memory_scope=memory_scope,
             t_start=t_start,
             base_duration_ms=record.duration_ms or 0,
+            workspace_path=workspace_path,
         )
         return record
 
@@ -364,6 +372,7 @@ class DAGOrchestrator:
         t_start: float,
         base_duration_ms: int = 0,
         steer_notes: Optional[list[str]] = None,
+        workspace_path: Optional[str] = None,
     ) -> None:
         dag_run_id = record.dag_run_id
         session_id = record.session_id
@@ -413,6 +422,7 @@ class DAGOrchestrator:
                     upstream_outputs=upstream_payload,
                     recalled_memory=effective_memory,
                     memory_scope=memory_scope,
+                    workspace_path=workspace_path,
                 )
                 return await self._subagent.run(task, attempt=attempt)
 
@@ -727,6 +737,7 @@ def create_delegate_dag_tool(orchestrator: DAGOrchestrator) -> BaseTool:
         )
         memory_scope = configurable.get("memory_scope")
         steer_notes = (turn_context or {}).get("steer_notes")
+        workspace_path = configurable.get("workspace_path")
 
         record = await orchestrator.plan_and_execute(
             goal=goal.strip(),
@@ -737,6 +748,7 @@ def create_delegate_dag_tool(orchestrator: DAGOrchestrator) -> BaseTool:
             recalled_memory=recalled_memory,
             memory_scope=memory_scope,
             steer_notes=steer_notes if isinstance(steer_notes, list) else None,
+            workspace_path=workspace_path if isinstance(workspace_path, str) else None,
         )
         if isinstance(turn_context, dict):
             turn_context["dag_run_id"] = record.dag_run_id

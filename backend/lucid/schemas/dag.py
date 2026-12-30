@@ -89,6 +89,7 @@ class SubagentTask(BaseModel):
     )
     recalled_memory: str = Field(default="", description="前置召回的相关只读长期记忆")
     memory_scope: Optional[str] = Field(default=None)
+    workspace_path: Optional[str] = Field(default=None, description="归属会话挂载的本地工作区根目录")
 
 
 class SubagentResult(BaseModel):

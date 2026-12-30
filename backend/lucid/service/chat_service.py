@@ -19,7 +19,15 @@ from langchain_core.messages import (
 )
 
 from lucid.config import AppSettings, WorkspacePaths
-from lucid.core import ApprovalStore, DAGOrchestrator, DAGRunStore, PromptBuilder
+from lucid.core import (
+    ApprovalStore,
+    DAGOrchestrator,
+    DAGRunStore,
+    PromptBuilder,
+    list_workspace_directory,
+    normalize_workspace_dir,
+    preview_workspace_file,
+)
 from lucid.core.state import (
     estimate_messages_tokens,
     fold_old_tool_messages,
@@ -36,6 +44,8 @@ from lucid.schemas import (
     LucidEvent,
     SessionInfo,
     StructuredSummary,
+    WorkspaceFilePreviewDTO,
+    WorkspaceTreeResponse,
 )
 
 from .memory_service import MemoryService
@@ -130,12 +140,54 @@ class ChatService:
         persona: str = "default",
         session_type: Literal["chat", "task"] = "chat",
         task_id: Optional[str] = None,
+        workspace_path: Optional[str] = None,
     ) -> SessionInfo:
+        normalized_ws = normalize_workspace_dir(workspace_path)
         return await self._session_store.create(
             title=title,
             persona=persona,
             session_type=session_type,
             task_id=task_id,
+            workspace_path=normalized_ws,
+        )
+
+    async def update_session_workspace(
+        self, session_id: str, workspace_path: Optional[str]
+    ) -> SessionInfo:
+        await self.get_session(session_id)
+        normalized_ws = normalize_workspace_dir(workspace_path)
+        updated = await self._session_store.set_workspace_path(session_id, normalized_ws)
+        if updated is None:
+            raise SessionNotFoundError(f"未找到会话: {session_id}")
+        return updated
+
+    async def list_session_workspace_files(
+        self, session_id: str, *, subdir: str = ""
+    ) -> WorkspaceTreeResponse:
+        session = await self.get_session(session_id)
+        if not session.workspace_path:
+            raise ValueError("当前对话尚未绑定本地工作区目录")
+        return await asyncio.to_thread(
+            list_workspace_directory, session.workspace_path, subdir=subdir
+        )
+
+    async def preview_session_workspace_file(
+        self,
+        session_id: str,
+        *,
+        path: str,
+        start_line: int = 1,
+        end_line: int = 240,
+    ) -> WorkspaceFilePreviewDTO:
+        session = await self.get_session(session_id)
+        if not session.workspace_path:
+            raise ValueError("当前对话尚未绑定本地工作区目录")
+        return await asyncio.to_thread(
+            preview_workspace_file,
+            session.workspace_path,
+            path,
+            start_line=start_line,
+            end_line=end_line,
         )
 
     async def list_sessions(
@@ -263,6 +315,7 @@ class ChatService:
                 content=content,
                 run_id=run_id,
                 recorder=recorder,
+                memory_scope=session.memory_scope,
             )
             return ChatResponse(
                 session_id=session_id,
@@ -283,8 +336,10 @@ class ChatService:
             "recorder": recorder,
             "pinned_tools": set(),
             "execution_mode": execution_mode,
+            "memory_scope": session.memory_scope,
             "turn_context": turn_context,
             "dag_run_ids": dag_run_ids,
+            "workspace_path": session.workspace_path,
         }
         config = {"configurable": configurable}
 
@@ -302,7 +357,12 @@ class ChatService:
             after_messages=final_state.get("messages", []),
         )
         await self._auto_touch_session(session, content)
-        self._schedule_post_turn_maintenance(session_id=session_id, run_id=run_id, new_messages=new_dtos)
+        self._schedule_post_turn_maintenance(
+            session_id=session_id,
+            run_id=run_id,
+            new_messages=new_dtos,
+            memory_scope=session.memory_scope,
+        )
 
         resolved_dag_id = turn_context.get("dag_run_id") or (dag_run_ids[-1] if dag_run_ids else None)
         pending_approvals = list(dict.fromkeys(turn_context.get("pending_approvals") or []))
@@ -423,6 +483,7 @@ class ChatService:
                 content=content,
                 run_id=resolved_run_id,
                 recorder=recorder,
+                memory_scope=session.memory_scope,
                 steer_notes=steer_notes,
             )
             if reply:
@@ -450,8 +511,10 @@ class ChatService:
             "recorder": recorder,
             "pinned_tools": set(),
             "execution_mode": execution_mode,
+            "memory_scope": session.memory_scope,
             "turn_context": turn_context,
             "dag_run_ids": dag_run_ids,
+            "workspace_path": session.workspace_path,
         }
         config = {"configurable": configurable}
 
@@ -501,7 +564,12 @@ class ChatService:
             after_messages=after_messages,
         )
         await self._auto_touch_session(session, content)
-        self._schedule_post_turn_maintenance(session_id=session_id, run_id=resolved_run_id, new_messages=new_dtos)
+        self._schedule_post_turn_maintenance(
+            session_id=session_id,
+            run_id=resolved_run_id,
+            new_messages=new_dtos,
+            memory_scope=session.memory_scope,
+        )
         done_frame: dict[str, Any] = {"type": "done", "run_id": resolved_run_id, "reply": final_reply}
         resolved_dag_id = turn_context.get("dag_run_id") or (dag_run_ids[-1] if dag_run_ids else None)
         if resolved_dag_id:
@@ -535,6 +603,8 @@ class ChatService:
             dag_run_id=dag_run_id,
             recorder=recorder,
             steer_notes=steer_notes,
+            memory_scope=session.memory_scope,
+            workspace_path=session.workspace_path,
         )
         if record is None:
             raise ValueError(f"未找到可恢复的 DAG 运行记录：{dag_run_id}")
@@ -597,7 +667,12 @@ class ChatService:
             except Exception:
                 logger.debug("跳过断点续跑 DAG 的 Checkpoint 状态同步", exc_info=True)
         await self._auto_touch_session(session, original_prompt)
-        self._schedule_post_turn_maintenance(session_id=session.session_id, run_id=run_id, new_messages=new_dtos)
+        self._schedule_post_turn_maintenance(
+            session_id=session.session_id,
+            run_id=run_id,
+            new_messages=new_dtos,
+            memory_scope=session.memory_scope,
+        )
         done_frame: dict[str, Any] = {
             "type": "done",
             "run_id": run_id,
@@ -621,10 +696,11 @@ class ChatService:
     ) -> tuple[str, str, list[str]]:
         """显式 execution_mode='dag' 直通路径：前置召回 → 动态 DAG 执行 → 主管家 Aggregator 汇总。"""
         assert self._dag_orchestrator is not None
+        effective_scope = memory_scope or session.memory_scope
         recalled_block = ""
         if self._memory_service is not None:
             t_rec = time.perf_counter()
-            bundle = await self._memory_service.recall_for_turn(content, scope=memory_scope)
+            bundle = await self._memory_service.recall_for_turn(content, scope=effective_scope)
             rec_ms = int((time.perf_counter() - t_rec) * 1000)
             recalled_block = bundle.prompt_block
             if bundle.recall_items or bundle.conflict_warnings:
@@ -646,8 +722,9 @@ class ChatService:
             run_id=run_id,
             recorder=recorder,
             recalled_memory=recalled_block,
-            memory_scope=memory_scope,
+            memory_scope=effective_scope,
             steer_notes=steer_notes,
+            workspace_path=session.workspace_path,
         )
         pending_approvals = [
             n.pending_approval_id for n in record.nodes.values() if n.pending_approval_id
@@ -724,7 +801,12 @@ class ChatService:
 
         await self._auto_touch_session(session, content)
         if sync_checkpoint:
-            self._schedule_post_turn_maintenance(session_id=session.session_id, run_id=run_id, new_messages=new_dtos)
+            self._schedule_post_turn_maintenance(
+                session_id=session.session_id,
+                run_id=run_id,
+                new_messages=new_dtos,
+                memory_scope=effective_scope,
+            )
         return reply, record.dag_run_id, pending_approvals
 
     # ---------- L2 软阈值异步维护与优雅停机 ----------
@@ -746,6 +828,7 @@ class ChatService:
         session_id: str,
         run_id: str,
         new_messages: list[ChatMessageDTO],
+        memory_scope: str = "global",
     ) -> None:
         if self._memory_service is None:
             return
@@ -754,7 +837,12 @@ class ChatService:
             return
 
         task = asyncio.create_task(
-            self._run_post_turn_maintenance(session_id=session_id, run_id=run_id, new_messages=new_messages)
+            self._run_post_turn_maintenance(
+                session_id=session_id,
+                run_id=run_id,
+                new_messages=new_messages,
+                memory_scope=memory_scope,
+            )
         )
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
@@ -765,17 +853,19 @@ class ChatService:
         session_id: str,
         run_id: str,
         new_messages: list[ChatMessageDTO],
+        memory_scope: str = "global",
     ) -> None:
         assert self._memory_service is not None
         try:
             # 1. L2 软阈值异步摘要压缩（避免在下一轮用户输入时同步阻塞）
             await self._try_soft_async_compress(session_id=session_id, parent_run_id=run_id)
 
-            # 2. 后台长期记忆提炼与冲突消解
+            # 2. 后台长期记忆提炼与冲突消解（按会话所属项目或全局作用域精准入库）
             if new_messages:
                 report = await self._memory_service.consolidate_messages(
                     session_id=session_id,
                     messages=new_messages,
+                    scope=memory_scope or "global",
                     run_id=run_id,
                 )
                 changed = (

@@ -62,6 +62,7 @@ class ApprovalService:
         dag_orchestrator: Optional[Any] = None,
         graph: Optional[Any] = None,
         run_store: Optional[Any] = None,
+        session_store: Optional[Any] = None,
         notifier: Optional[DesktopNotifier] = None,
         artifact_offload_chars: int = 3000,
     ) -> None:
@@ -74,6 +75,7 @@ class ApprovalService:
         self._dag_orchestrator = dag_orchestrator
         self._graph = graph
         self._run_store = run_store
+        self._session_store = session_store
         self._notifier = notifier
         self._artifact_offload_chars = artifact_offload_chars
 
@@ -222,8 +224,26 @@ class ApprovalService:
         )
 
         started = time.perf_counter()
+        invoke_config: dict[str, Any] = {
+            "configurable": {
+                "thread_id": approval.session_id,
+                "run_id": resolve_run_id,
+            }
+        }
+        if self._session_store is not None:
+            try:
+                sess_info = await self._session_store.get(approval.session_id)
+                if sess_info is not None:
+                    if sess_info.workspace_path:
+                        invoke_config["configurable"]["workspace_path"] = sess_info.workspace_path
+                    if sess_info.memory_scope:
+                        invoke_config["configurable"]["memory_scope"] = sess_info.memory_scope
+            except Exception:
+                pass
         try:
-            raw_out = await asyncio.wait_for(desc.tool.ainvoke(final_args), timeout=desc.timeout_sec)
+            raw_out = await asyncio.wait_for(
+                desc.tool.ainvoke(final_args, config=invoke_config), timeout=desc.timeout_sec
+            )
             output_text = _extract_text(raw_out)
             exec_status = "error" if output_text.startswith("[MCP Tool Error]") else "ok"
         except asyncio.TimeoutError:
@@ -332,6 +352,16 @@ class ApprovalService:
         """将审批执行结果写回会话历史与工作上下文，并在关联 DAG 时恢复推进剩余下游节点。"""
         dag_status: Optional[str] = None
         if approval.dag_run_id and approval.node_id and self._dag_orchestrator is not None:
+            session_memory_scope: Optional[str] = None
+            session_workspace_path: Optional[str] = None
+            if self._session_store is not None:
+                try:
+                    sess_info = await self._session_store.get(approval.session_id)
+                    if sess_info is not None:
+                        session_memory_scope = sess_info.memory_scope
+                        session_workspace_path = sess_info.workspace_path
+                except Exception:
+                    pass
             resumed = await self._dag_orchestrator.resume_after_approval(
                 dag_run_id=approval.dag_run_id,
                 node_id=approval.node_id,
@@ -340,6 +370,8 @@ class ApprovalService:
                 exec_status=exec_status,
                 final_args=final_args,
                 tool_output=tool_output,
+                memory_scope=session_memory_scope,
+                workspace_path=session_workspace_path,
                 recorder=recorder,
             )
             if resumed is not None:

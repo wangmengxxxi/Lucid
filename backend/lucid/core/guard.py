@@ -56,6 +56,7 @@ class ApprovalGuard:
         parent_run_id: Optional[str] = None,
         dag_run_id: Optional[str] = None,
         node_id: Optional[str] = None,
+        memory_scope: Optional[str] = None,
         recorder: Optional[RunEventRecorder] = None,
     ) -> Optional[ApprovalItem]:
         """若工具命中风险分级拦截策略，持久化 pending 审批单、发射透明事件并推送桌面通知；否则返回 None。"""
@@ -63,7 +64,9 @@ class ApprovalGuard:
         if not need_confirm:
             return None
 
-        conflict_warnings = await self._detect_related_memory_conflicts(tool_args)
+        conflict_warnings = await self._detect_related_memory_conflicts(
+            tool_args, memory_scope=memory_scope
+        )
         now = datetime.now(timezone.utc)
         item = ApprovalItem(
             session_id=session_id,
@@ -118,12 +121,19 @@ class ApprovalGuard:
 
         return saved
 
-    async def _detect_related_memory_conflicts(self, tool_args: dict[str, Any]) -> list[str]:
-        """联动 Phase 3 记忆冲突库：若高风险工具入参命中未决冲突的实体或邮箱/路径值，自动挂载高危警告。"""
+    async def _detect_related_memory_conflicts(
+        self, tool_args: dict[str, Any], *, memory_scope: Optional[str] = None
+    ) -> list[str]:
+        """联动 Phase 3 记忆冲突库：按当前会话作用域（项目 + 全局）检索，若高风险工具入参命中未决冲突则自动挂载高危警告。"""
         if self._memory_service is None or not tool_args:
             return []
         try:
-            conflicts = await self._memory_service.list_conflicts()
+            clean_scope = memory_scope.strip() if memory_scope and memory_scope.strip() else None
+            if clean_scope:
+                scopes = ["global"] if clean_scope == "global" else [clean_scope, "global"]
+                conflicts = await self._memory_service.list_conflicts(scopes=scopes)
+            else:
+                conflicts = await self._memory_service.list_conflicts()
         except Exception as exc:
             logger.debug("扫描待审记忆冲突跳过：%s", exc)
             return []

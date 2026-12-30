@@ -29,7 +29,10 @@ _SUBAGENT_FORBIDDEN_TOOLS = frozenset(
         "delete_scheduled_task",
     }
 )
-_NO_OFFLOAD_TOOLS = frozenset({"read_artifact", "search_artifact"})
+_NO_OFFLOAD_TOOLS = frozenset({"read_artifact", "search_artifact", "read_workspace_file"})
+_WORKSPACE_TOOL_NAMES = frozenset(
+    {"list_workspace_files", "read_workspace_file", "search_workspace_text", "write_workspace_file"}
+)
 
 _FLAGS_COMMENT_RE = re.compile(r"<!--\s*FLAGS:\s*(\{.*?\})\s*-->", re.DOTALL | re.IGNORECASE)
 _FLAGS_FENCE_RE = re.compile(r"```flags\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
@@ -134,7 +137,7 @@ class SubagentRunner:
         skill_registry: Optional[SkillRegistry] = None,
         memory_service: Optional[Any] = None,
         approval_guard: Optional[Any] = None,
-        model_name: str = "unknown",
+        model_name: str | Callable[[], str] = "unknown",
         max_steps: int = 6,
         default_timeout_sec: int = 90,
         artifact_offload_chars: int = 3000,
@@ -221,6 +224,8 @@ class SubagentRunner:
 
         # 2. 按最小权限白名单裁剪该节点的专属工具集
         all_descriptors = list(self._tools_provider())
+        if not (task.workspace_path and task.workspace_path.strip()):
+            all_descriptors = [d for d in all_descriptors if d.name not in _WORKSPACE_TOOL_NAMES]
         scoped_descriptors = assemble_scoped_tools(
             node,
             all_descriptors,
@@ -248,6 +253,13 @@ class SubagentRunner:
             idx_prompt = self._skill_registry.build_skill_index_prompt()
             if idx_prompt:
                 sys_parts.append(idx_prompt)
+
+        if task.workspace_path and task.workspace_path.strip():
+            sys_parts.append(
+                f"【当前挂载的本地工作区目录】\n"
+                f"- 根目录：`{task.workspace_path.strip()}`\n"
+                f"- 可直接调用 `list_workspace_files` / `read_workspace_file` / `search_workspace_text` 只读分析该目录内文件。"
+            )
 
         if task.recalled_memory.strip():
             sys_parts.append(f"【相关长期记忆（只读背景）】\n{task.recalled_memory.strip()}")
@@ -285,16 +297,19 @@ class SubagentRunner:
                 "node_id": node.node_id,
                 "recorder": recorder,
                 "pinned_tools": set(),
+                "workspace_path": task.workspace_path,
+                "memory_scope": task.memory_scope,
             }
         }
 
         # 5. 有界 ReAct 循环
         for step in range(self._max_steps):
+            resolved_model_name = self._model_name() if callable(self._model_name) else self._model_name
             await recorder.emit(
                 event_type=EventType.LLM_INPUT,
-                summary=f"子节点 `{node.node_id}` 第 {step + 1} 步调用模型 {self._model_name}",
+                summary=f"子节点 `{node.node_id}` 第 {step + 1} 步调用模型 {resolved_model_name}",
                 payload={
-                    "model": self._model_name,
+                    "model": resolved_model_name,
                     "node_id": node.node_id,
                     "step": step + 1,
                     "available_tools": allowed_tool_names,
@@ -338,6 +353,7 @@ class SubagentRunner:
                         parent_run_id=task.parent_run_id,
                         dag_run_id=task.dag_run_id,
                         node_id=node.node_id,
+                        memory_scope=task.memory_scope,
                         recorder=recorder,
                     )
                     if approval is not None:

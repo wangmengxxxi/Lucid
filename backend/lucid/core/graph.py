@@ -33,8 +33,11 @@ from .state import (
 )
 from .tool_router import ToolRouter
 
-# 防止按需读取 Artifact 或 DAG 汇总报告自身被再次归档导致死循环
-_NO_OFFLOAD_TOOLS = frozenset({"read_artifact", "search_artifact", "delegate_dag_plan"})
+# 防止按需读取 Artifact、工作区按行读文件或 DAG 汇总报告自身被再次归档导致死循环/二次跳转
+_NO_OFFLOAD_TOOLS = frozenset({"read_artifact", "search_artifact", "read_workspace_file", "delegate_dag_plan"})
+_WORKSPACE_TOOL_NAMES = frozenset(
+    {"list_workspace_files", "read_workspace_file", "search_workspace_text", "write_workspace_file"}
+)
 
 
 def _extract_text(content: Any) -> str:
@@ -110,7 +113,7 @@ def build_agent_graph(
     memory_service: Optional[Any] = None,
     consolidator: Optional[Any] = None,
     approval_guard: Optional[Any] = None,
-    model_name: str = "unknown",
+    model_name: str | Callable[[], str] = "unknown",
     trigger_turns: int = 20,
     keep_turns: int = 8,
     max_tokens: int = 14400,
@@ -142,6 +145,7 @@ def build_agent_graph(
         persona_name: str = configurable.get("persona", "default")
         pinned_tools: set[str] = configurable.get("pinned_tools") or set()
         memory_scope: Optional[str] = configurable.get("memory_scope")
+        workspace_path: Optional[str] = configurable.get("workspace_path")
 
         raw_messages = list(state.get("messages", []))
         current_struct = _load_structured_summary(state)
@@ -266,6 +270,8 @@ def build_agent_graph(
         all_descriptors = _current_descriptors()
         if execution_mode == "direct":
             all_descriptors = [d for d in all_descriptors if d.name != "delegate_dag_plan"]
+        if not (workspace_path and workspace_path.strip()):
+            all_descriptors = [d for d in all_descriptors if d.name not in _WORKSPACE_TOOL_NAMES]
         route_started = time.perf_counter()
         decision = router.route(
             all_descriptors,
@@ -298,6 +304,7 @@ def build_agent_graph(
             summary=active_summary,
             skill_index=skill_index,
             recalled_memory=recalled_prompt_block,
+            workspace_path=workspace_path,
         )
         # B7: 将用户在长任务运行中途追加的实时引导指令动态注入尾部（不破坏静态 Prompt Cache 前缀）
         live_steer_notes = (turn_context or {}).get("steer_notes")
@@ -321,8 +328,9 @@ def build_agent_graph(
         bound_llm = llm.bind_tools(selected_tools) if selected_tools else llm
 
         if recorder is not None:
+            resolved_model_name = model_name() if callable(model_name) else model_name
             llm_payload: dict[str, Any] = {
-                "model": model_name,
+                "model": resolved_model_name,
                 "message_count": len(msgs_for_llm),
                 "estimated_tokens": estimate_messages_tokens(msgs_for_llm),
                 "available_tools": decision.selected_names,
@@ -332,7 +340,7 @@ def build_agent_graph(
                 llm_payload["folded_saved_tokens"] = saved_tokens
             await recorder.emit(
                 event_type=EventType.LLM_INPUT,
-                summary=f"调用模型 {model_name}（上下文 {len(msgs_for_llm)} 条，约 {llm_payload['estimated_tokens']} tokens）",
+                summary=f"调用模型 {resolved_model_name}（上下文 {len(msgs_for_llm)} 条，约 {llm_payload['estimated_tokens']} tokens）",
                 payload=llm_payload,
             )
 
@@ -363,6 +371,7 @@ def build_agent_graph(
         session_id: str = str(configurable.get("display_session_id") or configurable.get("thread_id") or "global")
         run_id: Optional[str] = configurable.get("run_id")
         turn_context: Optional[dict[str, Any]] = configurable.get("turn_context")
+        memory_scope: Optional[str] = configurable.get("memory_scope")
 
         last_msg = state["messages"][-1]
         tool_calls = getattr(last_msg, "tool_calls", None) or []
@@ -385,6 +394,7 @@ def build_agent_graph(
                     tool_call_id=tool_call_id,
                     session_id=session_id,
                     run_id=run_id or "run_unknown",
+                    memory_scope=memory_scope,
                     recorder=recorder,
                 )
                 if approval is not None:
