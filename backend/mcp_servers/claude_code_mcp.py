@@ -9,6 +9,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -17,6 +18,7 @@ from mcp.server.fastmcp import FastMCP
 mcp = FastMCP("lucid-claude-code")
 
 _READONLY_TOOLS = "Read,Grep,Glob,Bash(git status:*),Bash(git diff:*),Bash(git log:*)"
+_CMD_META_RE = re.compile(r'[\r\n\x00&|<>^%!\"]')
 
 
 def _allowed_roots() -> list[Path]:
@@ -47,7 +49,17 @@ def _find_claude_binary() -> str | None:
     custom = os.getenv("CLAUDE_BIN", "").strip()
     if custom and Path(custom).is_file():
         return custom
-    return shutil.which("claude") or shutil.which("claude.cmd") or shutil.which("claude.ps1")
+    # Windows 优先选择 .exe / .ps1，避免 .cmd 批处理触发 cmd.exe 元字符解析注入
+    for name in ("claude.exe", "claude.ps1", "claude", "claude.cmd"):
+        found = shutil.which(name)
+        if found:
+            if found.lower().endswith((".cmd", ".bat")):
+                for ext in (".exe", ".ps1"):
+                    sibling = Path(found).with_suffix(ext)
+                    if sibling.is_file():
+                        return str(sibling)
+            return found
+    return None
 
 
 def _run_claude_cmd(prompt: str, cwd: Path, timeout_sec: int = 150) -> str:
@@ -55,8 +67,10 @@ def _run_claude_cmd(prompt: str, cwd: Path, timeout_sec: int = 150) -> str:
     if not binary:
         return "执行失败：本机 PATH 中未找到 `claude` CLI，请先安装并登录 Claude Code CLI（或配置 CLAUDE_BIN）。"
 
-    cli_args = ["-p", "--allowedTools", _READONLY_TOOLS, prompt]
-    if binary.lower().endswith(".ps1"):
+    # 通过 stdin 传递 prompt（而非拼接在命令行参数里），彻底阻断 CLI 选项注入与 Windows .cmd 批处理注入
+    cli_args = ["-p", "--allowedTools", _READONLY_TOOLS]
+    low_bin = binary.lower()
+    if low_bin.endswith(".ps1"):
         full_cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", binary, *cli_args]
     else:
         full_cmd = [binary, *cli_args]
@@ -64,6 +78,7 @@ def _run_claude_cmd(prompt: str, cwd: Path, timeout_sec: int = 150) -> str:
     proc = subprocess.run(
         full_cmd,
         cwd=str(cwd),
+        input=prompt,
         capture_output=True,
         text=True,
         encoding="utf-8",

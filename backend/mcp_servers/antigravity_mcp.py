@@ -13,12 +13,14 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
 from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("lucid-antigravity")
+_CMD_META_RE = re.compile(r'[\r\n\x00&|<>^%!\"]')
 
 
 def _allowed_roots() -> list[Path]:
@@ -49,7 +51,15 @@ def _find_antigravity_cli() -> str | None:
     custom = os.getenv("ATG_BIN", "").strip()
     if custom and Path(custom).is_file():
         return custom
-    return shutil.which("antigravity") or shutil.which("antigravity.cmd") or shutil.which("antigravity.exe")
+    return shutil.which("antigravity.exe") or shutil.which("antigravity") or shutil.which("antigravity.cmd")
+
+
+def _check_safe_cmd_args(cli: str, args: list[str]) -> str | None:
+    if cli.lower().endswith((".cmd", ".bat")):
+        for arg in args:
+            if _CMD_META_RE.search(arg):
+                return "安全拦截：目标路径包含 Windows 批处理敏感元字符，已拒绝传给 .cmd 启动器。"
+    return None
 
 
 def _has_antigravity_sdk() -> bool:
@@ -86,9 +96,14 @@ def atg_open_in_ide(path: str, line: int | None = None) -> str:
         return str(exc)
 
     if target.is_file() and line is not None and line > 0:
-        cmd = [cli, "--reuse-window", "--goto", f"{target}:{line}"]
+        cmd_args = ["--reuse-window", "--goto", f"{target}:{line}"]
     else:
-        cmd = [cli, "--reuse-window", str(target)]
+        cmd_args = ["--reuse-window", str(target)]
+
+    blocked = _check_safe_cmd_args(cli, cmd_args)
+    if blocked:
+        return blocked
+    cmd = [cli, *cmd_args]
 
     proc = subprocess.run(
         cmd,
@@ -119,8 +134,13 @@ def atg_open_diff(left_file: str, right_file: str) -> str:
     if not left.is_file() or not right.is_file():
         return "Diff 失败：left_file 和 right_file 都必须是存在的文件。"
 
+    diff_args = ["--reuse-window", "--diff", str(left), str(right)]
+    blocked = _check_safe_cmd_args(cli, diff_args)
+    if blocked:
+        return blocked
+
     proc = subprocess.run(
-        [cli, "--reuse-window", "--diff", str(left), str(right)],
+        [cli, *diff_args],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -146,20 +166,27 @@ async def atg_run_agent(prompt: str, workspace_path: str = "") -> str:
     if not os.getenv("GEMINI_API_KEY", "").strip():
         return "执行失败：尚未在环境变量中配置 GEMINI_API_KEY。"
 
+    validated_workspace: Path | None = None
     if workspace_path.strip():
         try:
-            _validate_path(workspace_path, must_exist=True)
+            validated_workspace = _validate_path(workspace_path, must_exist=True)
         except Exception as exc:
             return str(exc)
 
     from google.antigravity import Agent, LocalAgentConfig  # type: ignore[import-not-found]
 
-    config = LocalAgentConfig(
-        system_instructions="你是受 Lucid 调度的只读 Antigravity 助手，请精准回答或分析代码并输出清晰中文结论。",
+    sys_instr = "你是受 Lucid 调度的只读 Antigravity 助手，请精准回答或分析代码并输出清晰中文结论。"
+    if validated_workspace is not None:
+        sys_instr += f"\n当前授权分析工作区路径：{validated_workspace}"
+    config = LocalAgentConfig(system_instructions=sys_instr)
+    effective_prompt = (
+        f"[工作区：{validated_workspace}]\n{prompt.strip()}"
+        if validated_workspace is not None
+        else prompt.strip()
     )
     chunks: list[str] = []
     async with Agent(config) as agent:
-        response = await agent.chat(prompt.strip())
+        response = await agent.chat(effective_prompt)
         async for token in response:
             chunks.append(str(token))
     await asyncio.sleep(0)

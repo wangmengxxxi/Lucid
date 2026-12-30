@@ -24,7 +24,10 @@ async def upsert_mcp_server(
     request: Request,
 ) -> ApiResponse[MCPServerStatus]:
     manager = _get_manager(request)
-    status = await manager.upsert_server(body)
+    try:
+        status = await manager.upsert_server(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return ApiResponse.ok(status)
 
 

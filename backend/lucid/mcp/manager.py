@@ -22,6 +22,7 @@ from .config_loader import (
     build_scrubbed_env,
     resolve_command_and_args,
     resolve_http_endpoint,
+    validate_mcp_server_security,
 )
 from .loop_thread import DedicatedProactorBridge
 
@@ -142,11 +143,13 @@ class MCPManager:
         *,
         seed_defaults: bool = True,
         circuit_breaker_threshold: int = _CIRCUIT_BREAKER_THRESHOLD,
+        allow_shell_commands: bool = False,
     ) -> None:
         self._paths = paths
         self._loader = MCPConfigLoader(paths)
         self._seed_defaults = seed_defaults
         self._cb_threshold = circuit_breaker_threshold
+        self._allow_shell_commands = allow_shell_commands
         self._bridge = DedicatedProactorBridge()
         self._runtimes: dict[str, _ServerRuntime] = {}
         self._lock = asyncio.Lock()
@@ -175,7 +178,8 @@ class MCPManager:
             return self.list_statuses()
 
     async def upsert_server(self, cfg: MCPServerConfig) -> MCPServerStatus:
-        """新增或更新单个 MCP Server 配置并立即生效（热加载）。"""
+        """新增或更新单个 MCP Server 配置并立即生效（热加载，含安全白名单校验）。"""
+        validate_mcp_server_security(cfg, allow_shell_commands=self._allow_shell_commands)
         async with self._lock:
             configs = self._loader.load_configs()
             updated = [c for c in configs if c.name != cfg.name]

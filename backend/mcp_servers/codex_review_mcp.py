@@ -9,6 +9,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -41,19 +42,47 @@ def _validate_repo_path(repo_path: str) -> Path:
     return target
 
 
+_CMD_META_RE = re.compile(r'[\r\n\x00&|<>^%!\"]')
+
+
 def _find_codex_binary() -> str | None:
     custom = os.getenv("CODEX_BIN", "").strip()
     if custom and Path(custom).is_file():
         return custom
-    return shutil.which("codex") or shutil.which("codex.cmd") or shutil.which("codex.ps1")
+    # Windows 优先选择 .exe / .ps1，避免 .cmd 批处理触发 cmd.exe 元字符解析注入
+    for name in ("codex.exe", "codex.ps1", "codex", "codex.cmd"):
+        found = shutil.which(name)
+        if found:
+            if found.lower().endswith((".cmd", ".bat")):
+                for ext in (".exe", ".ps1"):
+                    sibling = Path(found).with_suffix(ext)
+                    if sibling.is_file():
+                        return str(sibling)
+            return found
+    return None
 
 
-def _run_codex_cmd(args: list[str], cwd: Path, timeout_sec: int = 150) -> str:
+def _run_codex_cmd(
+    args: list[str],
+    cwd: Path,
+    timeout_sec: int = 150,
+    *,
+    stdin_text: str | None = None,
+) -> str:
     binary = _find_codex_binary()
     if not binary:
         return "执行失败：本机 PATH 中未找到 `codex` CLI，请先安装并登录 OpenAI Codex CLI。"
 
-    if binary.lower().endswith(".ps1"):
+    low_bin = binary.lower()
+    if low_bin.endswith((".cmd", ".bat")):
+        for arg in args:
+            if _CMD_META_RE.search(arg):
+                return (
+                    "安全拦截：当前仅解析到 Windows 批处理包装器（.cmd/.bat），"
+                    "参数中包含批处理高危元字符，已拒绝执行。建议配置 CODEX_BIN 指向 .exe 或 .ps1。"
+                )
+
+    if low_bin.endswith(".ps1"):
         full_cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", binary, *args]
     else:
         full_cmd = [binary, *args]
@@ -61,6 +90,7 @@ def _run_codex_cmd(args: list[str], cwd: Path, timeout_sec: int = 150) -> str:
     proc = subprocess.run(
         full_cmd,
         cwd=str(cwd),
+        input=stdin_text,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -97,23 +127,28 @@ def codex_review_git_diff(repo_path: str, focus: str = "") -> str:
         return str(exc)
 
     args = ["review", "--uncommitted"]
-    if focus.strip():
-        args.append(focus.strip())
+    cleaned_focus = focus.strip()
+    if cleaned_focus:
+        if cleaned_focus.startswith("-"):
+            return "安全拦截：focus 参数不能以 `-` 开头，防止 CLI 标志注入。"
+        args.extend(["--", cleaned_focus])
     return _run_codex_cmd(args, cwd=target, timeout_sec=150)
 
 
 @mcp.tool()
 def codex_analyze_repo(repo_path: str, instruction: str) -> str:
     """在只读沙盒模式下调用本机 `codex exec` 对白名单仓库执行指定代码分析任务。"""
-    if not instruction.strip():
+    cleaned_instr = instruction.strip()
+    if not cleaned_instr:
         return "分析失败：instruction 不能为空。"
     try:
         target = _validate_repo_path(repo_path)
     except Exception as exc:
         return str(exc)
 
-    args = ["exec", "--sandbox", "read-only", instruction.strip()]
-    return _run_codex_cmd(args, cwd=target, timeout_sec=150)
+    # 通过 stdin (`-`) 传递自由提示词，彻底隔离 CLI 选项注入与 Windows .cmd 批处理参数解析风险
+    args = ["exec", "--sandbox", "read-only", "-"]
+    return _run_codex_cmd(args, cwd=target, timeout_sec=150, stdin_text=cleaned_instr)
 
 
 if __name__ == "__main__":
