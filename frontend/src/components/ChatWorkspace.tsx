@@ -5,12 +5,15 @@ import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowDown,
   ArrowUp,
-  Bell,
   Brain,
+  Check,
+  ChevronDown,
   Clock3,
   CornerDownRight,
   FileCode2,
   FileText,
+  FolderOpen,
+  FolderPlus,
   Image as ImageIcon,
   Loader2,
   Moon,
@@ -20,6 +23,8 @@ import {
   ScanEye,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
   Square,
   Sun,
   UploadCloud,
@@ -27,10 +32,12 @@ import {
 } from "lucide-react";
 import { lucidApi } from "../api/client";
 import {
+  extractFolderBasename,
   parseMessageWithAttachments,
   useLucidStore,
 } from "../store/useLucidStore";
 import type { ApprovalItem, LucidEvent, UploadedFileDTO } from "../types/lucid";
+import { resolveBackendUrl } from "../utils/desktop";
 import { InlineApprovalCard } from "./InlineApprovalCard";
 import { MarkdownContent } from "./MarkdownContent";
 import { NomiAvatar } from "./NomiAvatar";
@@ -60,6 +67,8 @@ export const ChatWorkspace: React.FC = () => {
     inspectorOpen,
     toggleInspector,
     openSettings,
+    llmConfig,
+    switchActiveLlmProfile,
     sessions,
     currentSessionId,
     messages,
@@ -80,6 +89,10 @@ export const ChatWorkspace: React.FC = () => {
     resumeInterruptedRun,
     inspectRun,
     inspectArtifact,
+    openWorkspaceFiles,
+    pickAndBindCurrentWorkspace,
+    pendingComposerInsert,
+    consumeComposerInsert,
     refreshSessionData,
     pushToast,
   } = useLucidStore();
@@ -88,17 +101,58 @@ export const ChatWorkspace: React.FC = () => {
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [draggingOver, setDraggingOver] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
   const lastCenteredSessionRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (modelMenuRef.current && !modelMenuRef.current.contains(e.target as Node)) {
+        setModelMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setModelMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [modelMenuOpen]);
 
   const currentSession = useMemo(
     () => sessions.find((s) => s.session_id === currentSessionId) ?? null,
     [currentSessionId, sessions]
   );
+  const workspaceFolderName = useMemo(
+    () => extractFolderBasename(currentSession?.workspace_path),
+    [currentSession?.workspace_path]
+  );
+
+  // 响应工作区文件浏览器的「引用到对话」快捷填入
+  useEffect(() => {
+    if (!pendingComposerInsert) return;
+    setInput((prev) =>
+      prev.trim() ? `${prev.trimEnd()}\n${pendingComposerInsert}` : pendingComposerInsert
+    );
+    consumeComposerInsert();
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.style.height = "auto";
+        el.style.height = `${Math.min(180, el.scrollHeight)}px`;
+      }
+    });
+  }, [consumeComposerInsert, pendingComposerInsert]);
 
   const eventsByRun = useMemo(() => {
     const map = new Map<string, LucidEvent[]>();
@@ -312,9 +366,14 @@ export const ChatWorkspace: React.FC = () => {
 
   const quickSuggestions = [
     {
-      icon: Clock3,
-      label: "每天早上 9 点帮我巡检昨日进度并提醒我",
-      action: () => void sendMessage("每天早上 9 点帮我巡检昨日进度并提醒我"),
+      icon: FolderPlus,
+      label: workspaceFolderName
+        ? `盘点当前工作区 ${workspaceFolderName} 的目录结构与核心模块`
+        : "选择本地文件夹，像 Codex 一样浏览并分析项目",
+      action: () =>
+        workspaceFolderName
+          ? void sendMessage("请先盘点当前绑定工作区的目录结构与核心模块，给出项目概览。")
+          : void pickAndBindCurrentWorkspace(),
     },
     {
       icon: Paperclip,
@@ -322,14 +381,14 @@ export const ChatWorkspace: React.FC = () => {
       action: () => fileInputRef.current?.click(),
     },
     {
+      icon: Clock3,
+      label: "每天早上 9 点帮我巡检昨日进度并提醒我",
+      action: () => void sendMessage("每天早上 9 点帮我巡检昨日进度并提醒我"),
+    },
+    {
       icon: Brain,
       label: "列出你目前记得的关于我的长期偏好",
       action: () => void sendMessage("列出你目前记得的关于我的长期偏好和重要事实。"),
-    },
-    {
-      icon: Bell,
-      label: "10 分钟后提醒我喝水休息一下",
-      action: () => void sendMessage("10 分钟后提醒我喝水休息一下"),
     },
   ];
 
@@ -377,9 +436,118 @@ export const ChatWorkspace: React.FC = () => {
               {currentSession?.title || "新对话"}
             </h1>
           )}
+
+          {workspaceFolderName ? (
+            <button
+              type="button"
+              onClick={openWorkspaceFiles}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full liquid-pill text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer max-w-[240px]"
+              title={`已挂载本地工作区：${currentSession?.workspace_path}（点击浏览工作区文件）`}
+            >
+              <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate font-mono text-[11.5px]">{workspaceFolderName}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void pickAndBindCurrentWorkspace()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full liquid-pill text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer shrink-0"
+              title="为当前对话挂载一个本地文件夹，让 Lucid 直接阅读和检索其中的项目文件"
+            >
+              <FolderPlus className="w-3.5 h-3.5 shrink-0" />
+              <span>打开本地目录</span>
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {/* 当前模型多方案快捷切换胶囊 */}
+          <div ref={modelMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setModelMenuOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full liquid-pill text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer max-w-[200px]"
+              title={
+                llmConfig
+                  ? `当前模型：${llmConfig.active_profile_name} (${llmConfig.active_model}) · 点击切换方案`
+                  : "配置大模型 API Key 与请求端点"
+              }
+            >
+              <Sparkles className="w-3.5 h-3.5 shrink-0 opacity-80" />
+              <span className="font-mono truncate">
+                {llmConfig?.active_model || "配置模型"}
+              </span>
+              <ChevronDown
+                className={`w-3 h-3 shrink-0 opacity-65 transition-transform ${
+                  modelMenuOpen ? "rotate-180" : ""
+                }`}
+              />
+            </button>
+
+            <AnimatePresence>
+              {modelMenuOpen && (
+                <motion.div
+                  initial={{ opacity: 0, y: 6, scale: 0.97 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 4, scale: 0.97 }}
+                  transition={{ duration: 0.14 }}
+                  className="absolute right-0 mt-2 w-[272px] rounded-2xl liquid-glass-strong border border-[var(--divider)] p-2 shadow-xl z-40 space-y-1"
+                >
+                  <div className="px-2.5 py-1 flex items-center justify-between text-[10.5px] font-semibold text-[var(--text-tertiary)]">
+                    <span>切换主对话模型（热生效）</span>
+                    <span>{llmConfig?.profiles.length ?? 0} 套</span>
+                  </div>
+
+                  <div className="max-h-[240px] overflow-y-auto space-y-0.5">
+                    {(llmConfig?.profiles ?? []).map((p) => (
+                      <button
+                        key={p.profile_id}
+                        type="button"
+                        onClick={() => {
+                          setModelMenuOpen(false);
+                          if (!p.is_active) {
+                            void switchActiveLlmProfile(p.profile_id);
+                          }
+                        }}
+                        className={`w-full text-left px-2.5 py-2 rounded-xl flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                          p.is_active
+                            ? "bg-[var(--accent)] text-[var(--accent-fg)]"
+                            : "hover:bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-[12px] font-semibold truncate">{p.name}</div>
+                          <div
+                            className={`font-mono text-[10.5px] truncate ${
+                              p.is_active ? "opacity-80" : "text-[var(--text-tertiary)]"
+                            }`}
+                          >
+                            {p.model}
+                          </div>
+                        </div>
+                        {p.is_active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="pt-1 border-t border-[var(--divider)]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setModelMenuOpen(false);
+                        openSettings("models");
+                      }}
+                      className="w-full px-2.5 py-2 rounded-xl text-[12px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--accent-soft)] flex items-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                      <span>管理 API Key 与请求端点…</span>
+                    </button>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
+
           {/* 待确认高风险操作提醒 */}
           {pendingApprovals.length > 0 && (
             <button
@@ -521,14 +689,14 @@ export const ChatWorkspace: React.FC = () => {
                         att.kind === "image" && att.downloadUrl ? (
                           <a
                             key={aIdx}
-                            href={att.downloadUrl}
+                            href={resolveBackendUrl(att.downloadUrl)}
                             target="_blank"
                             rel="noreferrer"
                             className="block rounded-2xl overflow-hidden liquid-glass p-1 hover:scale-[1.02] transition-transform"
                             title={att.filename}
                           >
                             <img
-                              src={att.downloadUrl}
+                              src={resolveBackendUrl(att.downloadUrl)}
                               alt={att.filename}
                               className="max-h-40 max-w-[220px] rounded-xl object-cover block"
                             />
@@ -541,7 +709,11 @@ export const ChatWorkspace: React.FC = () => {
                               if (att.artifactId) {
                                 inspectArtifact(att.artifactId);
                               } else if (att.downloadUrl && att.downloadUrl.startsWith("/api/files/")) {
-                                window.open(att.downloadUrl, "_blank", "noopener,noreferrer");
+                                window.open(
+                                  resolveBackendUrl(att.downloadUrl),
+                                  "_blank",
+                                  "noopener,noreferrer"
+                                );
                               }
                             }}
                             className="inline-flex items-center gap-2 px-3 py-2 rounded-2xl liquid-glass text-[12.5px] text-[var(--text-primary)] hover:liquid-glass-strong transition-all cursor-pointer"

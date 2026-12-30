@@ -16,6 +16,10 @@ import type {
   FactCategory,
   FactItem,
   HealthData,
+  LLMConfigResponse,
+  LLMProfileUpsertRequest,
+  LLMTestRequest,
+  LLMTestResponse,
   LucidEvent,
   MCPServerConfigInput,
   MCPServerStatus,
@@ -32,19 +36,26 @@ import type {
   SteerNote,
   ToolMetricsReport,
   UploadedFileDTO,
+  WorkspaceFilePreviewDTO,
+  WorkspaceTreeResponse,
 } from "../types/lucid";
 
-const API_BASE = "/api";
+import { getBackendHttpBase, getBackendWsOrigin } from "../utils/desktop";
+
 const API_TOKEN =
   ((import.meta as unknown as { env?: Record<string, string | undefined> }).env
     ?.VITE_LUCID_API_TOKEN ?? "").trim();
+
+function getApiBase(): string {
+  return `${getBackendHttpBase()}/api`;
+}
 
 function buildAuthHeaders(): Record<string, string> {
   return API_TOKEN ? { Authorization: `Bearer ${API_TOKEN}` } : {};
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(`${API_BASE}${path}`, {
+  const resp = await fetch(`${getApiBase()}${path}`, {
     ...init,
     headers: {
       "Content-Type": "application/json",
@@ -68,16 +79,74 @@ export const lucidApi = {
   // Health
   getHealth: () => request<HealthData>("/health"),
 
+  // LLM Multi-Profile Settings (Phase 6D)
+  getLlmConfig: () => request<LLMConfigResponse>("/settings/llm"),
+  createLlmProfile: (payload: LLMProfileUpsertRequest) =>
+    request<LLMConfigResponse>("/settings/llm/profiles", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateLlmProfile: (profileId: string, payload: LLMProfileUpsertRequest) =>
+    request<LLMConfigResponse>(`/settings/llm/profiles/${encodeURIComponent(profileId)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteLlmProfile: (profileId: string) =>
+    request<LLMConfigResponse>(`/settings/llm/profiles/${encodeURIComponent(profileId)}`, {
+      method: "DELETE",
+    }),
+  activateLlmProfile: (profileId: string) =>
+    request<LLMConfigResponse>("/settings/llm/active", {
+      method: "POST",
+      body: JSON.stringify({ profile_id: profileId }),
+    }),
+  activateMemoryLlmProfile: (profileId: string | null) =>
+    request<LLMConfigResponse>("/settings/llm/memory-active", {
+      method: "POST",
+      body: JSON.stringify({ profile_id: profileId }),
+    }),
+  testLlmConnection: (payload: LLMTestRequest) =>
+    request<LLMTestResponse>("/settings/llm/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
   // Sessions & Messages & Events
   listSessions: (sessionType?: SessionType) =>
     request<SessionInfo[]>(
       `/sessions${sessionType ? `?session_type=${encodeURIComponent(sessionType)}` : ""}`
     ),
-  createSession: (title = "新对话", persona = "default") =>
+  createSession: (title = "新对话", persona = "default", workspacePath?: string | null) =>
     request<SessionInfo>("/sessions", {
       method: "POST",
-      body: JSON.stringify({ title, persona }),
+      body: JSON.stringify({
+        title,
+        persona,
+        ...(workspacePath ? { workspace_path: workspacePath } : {}),
+      }),
     }),
+  updateSessionWorkspace: (sessionId: string, workspacePath: string | null) =>
+    request<SessionInfo>(`/sessions/${encodeURIComponent(sessionId)}/workspace`, {
+      method: "PATCH",
+      body: JSON.stringify({ workspace_path: workspacePath }),
+    }),
+  listSessionWorkspaceFiles: (sessionId: string, subdir = "") =>
+    request<WorkspaceTreeResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/workspace/files${
+        subdir ? `?subdir=${encodeURIComponent(subdir)}` : ""
+      }`
+    ),
+  previewSessionWorkspaceFile: (
+    sessionId: string,
+    path: string,
+    startLine = 1,
+    endLine = 240
+  ) =>
+    request<WorkspaceFilePreviewDTO>(
+      `/sessions/${encodeURIComponent(sessionId)}/workspace/file?path=${encodeURIComponent(
+        path
+      )}&start_line=${startLine}&end_line=${endLine}`
+    ),
   deleteSession: (sessionId: string) =>
     request<{ deleted: boolean }>(`/sessions/${encodeURIComponent(sessionId)}`, {
       method: "DELETE",
@@ -122,22 +191,29 @@ export const lucidApi = {
 
   // Memories (L2 / L3 / L4 / Conflicts / Artifacts)
   getMemoryStats: () => request<MemoryStatsDTO>("/memories/stats"),
-  auditMemories: () => request<MemoryAuditReport>("/memories/audit"),
+  auditMemories: (scope?: string) =>
+    request<MemoryAuditReport>(
+      `/memories/audit${scope ? `?scope=${encodeURIComponent(scope)}` : ""}`
+    ),
   getProfile: () => request<ProfileDTO>("/memories/profile"),
   updateProfile: (content: string) =>
     request<ProfileDTO>("/memories/profile", {
       method: "PUT",
       body: JSON.stringify({ content }),
     }),
-  listFacts: (keyword?: string) =>
-    request<FactItem[]>(
-      `/memories/facts${keyword ? `?keyword=${encodeURIComponent(keyword)}` : ""}`
-    ),
+  listFacts: (params?: { keyword?: string; scope?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.keyword) qs.set("keyword", params.keyword);
+    if (params?.scope) qs.set("scope", params.scope);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<FactItem[]>(`/memories/facts${suffix}`);
+  },
   createFact: (payload: {
     category: FactCategory;
     entity: string;
     key: string;
     value: string;
+    scope?: string;
     note?: string;
   }) =>
     request<{ action: string; fact: FactItem; message: string }>("/memories/facts", {
@@ -156,7 +232,10 @@ export const lucidApi = {
     request<{ deleted: boolean }>(`/memories/facts/${encodeURIComponent(factId)}`, {
       method: "DELETE",
     }),
-  listConflicts: () => request<ConflictItem[]>("/memories/conflicts"),
+  listConflicts: (scope?: string) =>
+    request<ConflictItem[]>(
+      `/memories/conflicts${scope ? `?scope=${encodeURIComponent(scope)}` : ""}`
+    ),
   resolveConflict: (
     proposalFactId: string,
     action: "keep_old" | "accept_new" | "keep_both",
@@ -166,7 +245,11 @@ export const lucidApi = {
       method: "POST",
       body: JSON.stringify({ action, reason }),
     }),
-  listEpisodes: () => request<EpisodeItem[]>("/memories/episodes?limit=80"),
+  listEpisodes: (scope?: string) => {
+    const qs = new URLSearchParams({ limit: "100" });
+    if (scope) qs.set("scope", scope);
+    return request<EpisodeItem[]>(`/memories/episodes?${qs.toString()}`);
+  },
   updateEpisode: (
     episodeId: string,
     payload: { title?: string; summary?: string; status?: string; importance?: number }
@@ -256,7 +339,7 @@ export const lucidApi = {
     const formData = new FormData();
     formData.append("file", file);
     formData.append("session_id", sessionId);
-    const resp = await fetch(`${API_BASE}/files/upload`, {
+    const resp = await fetch(`${getApiBase()}/files/upload`, {
       method: "POST",
       headers: buildAuthHeaders(),
       body: formData,
@@ -319,9 +402,8 @@ function openRunWebSocket(
   initialFrame: Record<string, unknown>,
   callbacks: StreamChatCallbacks
 ): () => void {
-  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const tokenSuffix = API_TOKEN ? `?token=${encodeURIComponent(API_TOKEN)}` : "";
-  const wsUrl = `${proto}//${window.location.host}/api/ws/${encodeURIComponent(sessionId)}${tokenSuffix}`;
+  const wsUrl = `${getBackendWsOrigin()}/api/ws/${encodeURIComponent(sessionId)}${tokenSuffix}`;
   const ws = new WebSocket(wsUrl);
   let detachedOrFinished = false;
 

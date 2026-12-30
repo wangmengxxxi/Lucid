@@ -18,6 +18,75 @@ export interface HealthData {
   server_time: string;
 }
 
+/* ---------- Phase 6D 多方案大模型配置 ---------- */
+
+export interface LLMProviderPresetDTO {
+  provider: string;
+  label: string;
+  default_base_url: string;
+  default_model: string;
+  suggested_models: string[];
+  requires_api_key: boolean;
+  description: string;
+}
+
+export interface LLMProfileDTO {
+  profile_id: string;
+  name: string;
+  provider: string;
+  model: string;
+  base_url: string;
+  api_key_masked: string;
+  has_api_key: boolean;
+  is_active: boolean;
+  is_memory_active: boolean;
+  is_env_fallback: boolean;
+  note: string;
+  updated_at?: string | null;
+}
+
+export interface LLMConfigResponse {
+  active_profile_id?: string | null;
+  memory_profile_id?: string | null;
+  active_profile_name: string;
+  active_provider: string;
+  active_model: string;
+  active_base_url: string;
+  active_has_api_key: boolean;
+  profiles: LLMProfileDTO[];
+  presets: LLMProviderPresetDTO[];
+  config_path: string;
+}
+
+export interface LLMProfileUpsertRequest {
+  name: string;
+  provider: string;
+  model: string;
+  base_url: string;
+  api_key?: string | null;
+  clear_api_key?: boolean;
+  note?: string;
+  activate?: boolean;
+}
+
+export interface LLMTestRequest {
+  profile_id?: string | null;
+  provider?: string;
+  model?: string;
+  base_url?: string;
+  api_key?: string;
+}
+
+export interface LLMTestResponse {
+  ok: boolean;
+  latency_ms: number;
+  provider: string;
+  model: string;
+  base_url: string;
+  reply_preview: string;
+  error?: string | null;
+}
+
 export type ExecutionMode = "auto" | "direct" | "dag";
 export type SessionType = "chat" | "task";
 
@@ -27,8 +96,34 @@ export interface SessionInfo {
   persona: string;
   session_type: SessionType;
   task_id: string | null;
+  workspace_path?: string | null;
+  memory_scope?: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface WorkspaceEntryDTO {
+  name: string;
+  relative_path: string;
+  is_dir: boolean;
+  size_bytes?: number | null;
+}
+
+export interface WorkspaceTreeResponse {
+  workspace_path: string;
+  subdir: string;
+  entries: WorkspaceEntryDTO[];
+  truncated: boolean;
+}
+
+export interface WorkspaceFilePreviewDTO {
+  workspace_path: string;
+  relative_path: string;
+  start_line: number;
+  end_line: number;
+  total_lines: number;
+  content: string;
+  truncated: boolean;
 }
 
 export interface ChatMessageDTO {

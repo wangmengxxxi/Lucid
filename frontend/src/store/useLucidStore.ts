@@ -12,17 +12,53 @@ import type {
   ChatMessageDTO,
   DAGRunRecord,
   HealthData,
+  LLMConfigResponse,
   LucidEvent,
   RunRecord,
   SessionInfo,
   SteerNote,
   UploadedFileDTO,
 } from "../types/lucid";
+import { desktopBridge } from "../utils/desktop";
 
 export type ThemeMode = "light" | "dark";
-export type InspectorTab = "timeline" | "dag" | "memory" | "artifact";
-export type SettingsTab = "memory" | "tasks" | "tools" | "approvals";
+export type InspectorTab = "timeline" | "files" | "dag" | "memory" | "artifact";
+export type SettingsTab = "models" | "memory" | "tasks" | "tools" | "approvals";
 export type MemorySubTab = "profile" | "facts" | "conflicts" | "episodes" | "artifacts";
+
+export function extractFolderBasename(folderPath?: string | null): string {
+  if (!folderPath) return "";
+  const cleaned = folderPath.trim().replace(/[\\/]+$/, "");
+  if (!cleaned) return folderPath.trim();
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || cleaned;
+}
+
+/** 将本地工作区路径规范化为分组键（消除 Windows 大小写和尾部斜杠差异） */
+export function normalizeWorkspaceKey(folderPath?: string | null): string {
+  if (!folderPath) return "";
+  return folderPath.trim().replace(/[\\/]+$/, "").replace(/\//g, "\\").toLowerCase();
+}
+
+/** 将 `project:<slug>_<hash>` 格式化为可读项目名 */
+export function formatMemoryScopeLabel(
+  scope: string,
+  sessions?: Array<{ workspace_path?: string | null; memory_scope?: string }>
+): string {
+  if (!scope || scope === "global") return "全局记忆";
+  if (sessions) {
+    const matched = sessions.find((s) => s.memory_scope === scope && s.workspace_path);
+    if (matched?.workspace_path) {
+      return extractFolderBasename(matched.workspace_path);
+    }
+  }
+  if (scope.startsWith("project:")) {
+    const body = scope.slice("project:".length);
+    const trimmed = body.replace(/_[0-9a-f]{8}$/i, "");
+    return trimmed || body;
+  }
+  return scope;
+}
 
 export interface ToastItem {
   id: string;
@@ -141,14 +177,17 @@ interface LucidState {
   theme: ThemeMode;
   sidebarOpen: boolean;
   inspectorOpen: boolean;
+  inspectorWidth: number;
   inspectorTab: InspectorTab;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
   memorySubTab: MemorySubTab;
   memorySearchHint: string;
+  memoryScopeFilter: string;
 
-  // Health & badges & global background runs
+  // Health & badges & global background runs & LLM config
   health: HealthData | null;
+  llmConfig: LLMConfigResponse | null;
   pendingApprovals: ApprovalItem[];
   pendingConflictsCount: number;
   activeRunsBySession: Record<string, RunRecord>;
@@ -169,6 +208,7 @@ interface LucidState {
   selectedDagRunId: string | null;
   selectedArtifactId: string | null;
   selectedNodeFilter: string | null;
+  pendingComposerInsert: string | null;
 
   // Live streaming / attached background run state (for currentSessionId)
   isStreaming: boolean;
@@ -188,18 +228,34 @@ interface LucidState {
   toggleSidebar: () => void;
   setInspectorOpen: (open: boolean) => void;
   toggleInspector: () => void;
+  setInspectorWidth: (width: number) => void;
   setInspectorTab: (tab: InspectorTab) => void;
-  openSettings: (tab?: SettingsTab, memorySubTab?: MemorySubTab, searchHint?: string) => void;
+  openSettings: (
+    tab?: SettingsTab,
+    memorySubTab?: MemorySubTab,
+    searchHint?: string,
+    scopeFilter?: string
+  ) => void;
   closeSettings: () => void;
   setSettingsTab: (tab: SettingsTab) => void;
   setMemorySubTab: (tab: MemorySubTab) => void;
   setMemorySearchHint: (hint: string) => void;
+  setMemoryScopeFilter: (scope: string) => void;
 
   initApp: () => Promise<void>;
+  loadLlmConfig: () => Promise<LLMConfigResponse | null>;
+  setLlmConfig: (cfg: LLMConfigResponse) => void;
+  switchActiveLlmProfile: (profileId: string) => Promise<void>;
   refreshGlobalBadges: () => Promise<void>;
   loadSessions: () => Promise<SessionInfo[]>;
   selectSession: (sessionId: string) => Promise<void>;
-  createSession: (title?: string) => Promise<SessionInfo | null>;
+  createSession: (title?: string, workspacePath?: string | null) => Promise<SessionInfo | null>;
+  pickAndCreateWorkspaceSession: () => Promise<SessionInfo | null>;
+  bindSessionWorkspace: (sessionId: string, workspacePath: string | null) => Promise<SessionInfo | null>;
+  pickAndBindCurrentWorkspace: () => Promise<SessionInfo | null>;
+  openWorkspaceFiles: () => void;
+  insertIntoComposer: (text: string) => void;
+  consumeComposerInsert: () => void;
   deleteSession: (sessionId: string) => Promise<void>;
   refreshSessionData: (sessionId?: string) => Promise<void>;
 
@@ -220,6 +276,23 @@ interface LucidState {
 }
 
 const THEME_STORAGE_KEY = "lucid_theme_preference";
+const INSPECTOR_WIDTH_STORAGE_KEY = "lucid_inspector_width";
+export const INSPECTOR_MIN_WIDTH = 360;
+export const INSPECTOR_MAX_WIDTH = 820;
+export const INSPECTOR_DEFAULT_WIDTH = 420;
+
+function readInitialInspectorWidth(): number {
+  try {
+    const raw = window.localStorage.getItem(INSPECTOR_WIDTH_STORAGE_KEY);
+    const parsed = raw ? Number(raw) : NaN;
+    if (!Number.isNaN(parsed) && parsed >= INSPECTOR_MIN_WIDTH && parsed <= INSPECTOR_MAX_WIDTH) {
+      return Math.round(parsed);
+    }
+  } catch {
+    // ignore
+  }
+  return INSPECTOR_DEFAULT_WIDTH;
+}
 
 function readInitialTheme(): ThemeMode {
   try {
@@ -503,13 +576,16 @@ export const useLucidStore = create<LucidState>((set, get) => {
     theme: initialTheme,
     sidebarOpen: true,
     inspectorOpen: false,
+    inspectorWidth: readInitialInspectorWidth(),
     inspectorTab: "timeline",
     settingsOpen: false,
     settingsTab: "memory",
     memorySubTab: "profile",
     memorySearchHint: "",
+    memoryScopeFilter: "all",
 
     health: null,
+    llmConfig: null,
     pendingApprovals: [],
     pendingConflictsCount: 0,
     activeRunsBySession: {},
@@ -528,6 +604,7 @@ export const useLucidStore = create<LucidState>((set, get) => {
     selectedDagRunId: null,
     selectedArtifactId: null,
     selectedNodeFilter: null,
+    pendingComposerInsert: null,
 
     isStreaming: false,
     streamingText: "",
@@ -553,20 +630,33 @@ export const useLucidStore = create<LucidState>((set, get) => {
     toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
     setInspectorOpen: (open) => set({ inspectorOpen: open }),
     toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
+    setInspectorWidth: (width) => {
+      const clamped = Math.round(
+        Math.max(INSPECTOR_MIN_WIDTH, Math.min(INSPECTOR_MAX_WIDTH, width))
+      );
+      try {
+        window.localStorage.setItem(INSPECTOR_WIDTH_STORAGE_KEY, String(clamped));
+      } catch {
+        // ignore
+      }
+      set({ inspectorWidth: clamped });
+    },
     setInspectorTab: (tab) => set({ inspectorTab: tab }),
 
-    openSettings: (tab = "memory", memorySubTab, searchHint) =>
+    openSettings: (tab = "memory", memorySubTab, searchHint, scopeFilter) =>
       set((s) => ({
         settingsOpen: true,
         settingsTab: tab,
         memorySubTab: memorySubTab ?? s.memorySubTab,
         memorySearchHint: searchHint ?? s.memorySearchHint,
+        memoryScopeFilter: scopeFilter ?? s.memoryScopeFilter,
       })),
 
     closeSettings: () => set({ settingsOpen: false }),
     setSettingsTab: (tab) => set({ settingsTab: tab }),
     setMemorySubTab: (tab) => set({ memorySubTab: tab }),
     setMemorySearchHint: (hint) => set({ memorySearchHint: hint }),
+    setMemoryScopeFilter: (scope) => set({ memoryScopeFilter: scope || "all" }),
 
     pushToast: (tone, message) => {
       const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -581,8 +671,9 @@ export const useLucidStore = create<LucidState>((set, get) => {
 
     initApp: async () => {
       try {
-        const [health, sessions, pendingApprovals, conflicts, runs] = await Promise.all([
+        const [health, llmConfig, sessions, pendingApprovals, conflicts, runs] = await Promise.all([
           lucidApi.getHealth().catch(() => null),
+          lucidApi.getLlmConfig().catch(() => null),
           lucidApi.listSessions().catch(() => []),
           lucidApi.listApprovals({ status: "pending" }).catch(() => []),
           lucidApi.listConflicts().catch(() => []),
@@ -591,6 +682,7 @@ export const useLucidStore = create<LucidState>((set, get) => {
 
         set({
           health,
+          llmConfig,
           sessions,
           pendingApprovals,
           pendingConflictsCount: conflicts.length,
@@ -604,6 +696,28 @@ export const useLucidStore = create<LucidState>((set, get) => {
         }
       } catch (err) {
         get().pushToast("error", err instanceof Error ? err.message : "初始化连接失败");
+      }
+    },
+
+    loadLlmConfig: async () => {
+      try {
+        const cfg = await lucidApi.getLlmConfig();
+        set({ llmConfig: cfg });
+        return cfg;
+      } catch {
+        return null;
+      }
+    },
+
+    setLlmConfig: (cfg) => set({ llmConfig: cfg }),
+
+    switchActiveLlmProfile: async (profileId) => {
+      try {
+        const cfg = await lucidApi.activateLlmProfile(profileId);
+        set({ llmConfig: cfg });
+        get().pushToast("success", `已热切换主模型：${cfg.active_profile_name}（${cfg.active_model}）`);
+      } catch (err) {
+        get().pushToast("error", err instanceof Error ? err.message : "切换模型方案失败");
       }
     },
 
@@ -650,13 +764,15 @@ export const useLucidStore = create<LucidState>((set, get) => {
       await get().refreshSessionData(sessionId);
     },
 
-    createSession: async (title = "新对话") => {
+    createSession: async (title = "新对话", workspacePath?: string | null) => {
       get().detachStreaming();
       try {
-        const created = await lucidApi.createSession(title);
+        const cleanWs = workspacePath?.trim() || null;
+        const created = await lucidApi.createSession(title, "default", cleanWs);
         set((s) => ({
           settingsOpen: false,
-          inspectorOpen: false,
+          inspectorOpen: Boolean(created.workspace_path),
+          inspectorTab: created.workspace_path ? "files" : s.inspectorTab,
           sessions: [created, ...s.sessions.filter((x) => x.session_id !== created.session_id)],
           currentSessionId: created.session_id,
           messages: [],
@@ -669,12 +785,79 @@ export const useLucidStore = create<LucidState>((set, get) => {
           selectedArtifactId: null,
           selectedNodeFilter: null,
         }));
+        if (created.workspace_path) {
+          get().pushToast(
+            "success",
+            `已在项目「${extractFolderBasename(created.workspace_path)}」下新建对话`
+          );
+        }
         return created;
       } catch (err) {
         get().pushToast("error", err instanceof Error ? err.message : "新建对话失败");
         return null;
       }
     },
+
+    pickAndCreateWorkspaceSession: async () => {
+      let chosen: string | null = null;
+      if (desktopBridge.isDesktop()) {
+        chosen = await desktopBridge.pickLocalFolder();
+      } else {
+        const input = window.prompt("请输入要打开的本地项目文件夹绝对路径（例如 F:\\agent_project\\Lucid）：");
+        chosen = input ? input.trim() : null;
+      }
+      if (!chosen) return null;
+      return get().createSession("新对话", chosen);
+    },
+
+    bindSessionWorkspace: async (sessionId, workspacePath) => {
+      try {
+        const updated = await lucidApi.updateSessionWorkspace(sessionId, workspacePath);
+        set((s) => ({
+          sessions: s.sessions.map((item) =>
+            item.session_id === sessionId ? updated : item
+          ),
+          inspectorOpen: updated.workspace_path ? true : s.inspectorOpen,
+          inspectorTab: updated.workspace_path ? "files" : s.inspectorTab,
+        }));
+        if (updated.workspace_path) {
+          get().pushToast("success", `已挂载工作区：${extractFolderBasename(updated.workspace_path)}`);
+        } else {
+          get().pushToast("info", "已解除当前对话的本地工作区绑定");
+        }
+        return updated;
+      } catch (err) {
+        get().pushToast("error", err instanceof Error ? err.message : "更新工作区失败");
+        return null;
+      }
+    },
+
+    pickAndBindCurrentWorkspace: async () => {
+      let sid = get().currentSessionId;
+      let chosen: string | null = null;
+      if (desktopBridge.isDesktop()) {
+        chosen = await desktopBridge.pickLocalFolder();
+      } else {
+        const cur = get().sessions.find((s) => s.session_id === sid)?.workspace_path ?? "";
+        const input = window.prompt("请输入本地工作区文件夹绝对路径：", cur);
+        chosen = input ? input.trim() : null;
+      }
+      if (!chosen) return null;
+      if (!sid) {
+        return get().createSession("新对话", chosen);
+      }
+      return get().bindSessionWorkspace(sid, chosen);
+    },
+
+    openWorkspaceFiles: () => {
+      set({
+        inspectorOpen: true,
+        inspectorTab: "files",
+      });
+    },
+
+    insertIntoComposer: (text) => set({ pendingComposerInsert: text }),
+    consumeComposerInsert: () => set({ pendingComposerInsert: null }),
 
     deleteSession: async (sessionId) => {
       try {
