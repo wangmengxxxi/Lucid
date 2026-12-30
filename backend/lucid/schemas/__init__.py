@@ -13,6 +13,11 @@ from .chat import (
     ChatResponse,
     SessionCreateRequest,
     SessionInfo,
+    SessionWorkspaceUpdateRequest,
+    WorkspaceEntryDTO,
+    WorkspaceFilePreviewDTO,
+    WorkspaceTreeResponse,
+    derive_workspace_memory_scope,
 )
 from .common import ApiResponse, HealthData
 from .dag import (
@@ -29,6 +34,15 @@ from .dag import (
     TaskPlan,
 )
 from .event import EventType, LucidEvent, MemoryRecallItem
+from .llm import (
+    LLMActivateRequest,
+    LLMConfigResponse,
+    LLMProfileDTO,
+    LLMProfileUpsertRequest,
+    LLMProviderPresetDTO,
+    LLMTestRequest,
+    LLMTestResponse,
+)
 from .mcp import (
     MCPServerConfig,
     MCPServerStatus,
@@ -121,6 +135,13 @@ __all__ = [
     "FactUpsertResult",
     "FailurePolicy",
     "HealthData",
+    "LLMActivateRequest",
+    "LLMConfigResponse",
+    "LLMProfileDTO",
+    "LLMProfileUpsertRequest",
+    "LLMProviderPresetDTO",
+    "LLMTestRequest",
+    "LLMTestResponse",
     "LucidEvent",
     "MCPServerConfig",
     "MCPServerStatus",
@@ -152,6 +173,7 @@ __all__ = [
     "ScoredFact",
     "SessionCreateRequest",
     "SessionInfo",
+    "SessionWorkspaceUpdateRequest",
     "SkillDetail",
     "SkillMeta",
     "SkillUpdateRequest",
@@ -166,4 +188,8 @@ __all__ = [
     "TaskUpdateRequest",
     "ToolMetricItem",
     "ToolMetricsReport",
+    "WorkspaceEntryDTO",
+    "WorkspaceFilePreviewDTO",
+    "WorkspaceTreeResponse",
+    "derive_workspace_memory_scope",
 ]

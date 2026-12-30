@@ -2,6 +2,7 @@
 
 from .approval_service import ApprovalNotFoundError, ApprovalService
 from .chat_service import ChatService, SessionNotFoundError
+from .llm_config_service import LLMConfigService
 from .memory_service import MemoryService
 from .run_manager import RunManager, RunNotFoundError
 from .run_store import InMemoryRunStore, PostgresRunStore, RunStore
@@ -13,6 +14,7 @@ __all__ = [
     "ChatService",
     "InMemoryRunStore",
     "InMemorySessionStore",
+    "LLMConfigService",
     "MemoryService",
     "PostgresRunStore",
     "PostgresSessionStore",

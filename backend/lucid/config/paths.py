@@ -50,6 +50,10 @@ class WorkspacePaths:
     def mcp_config_path(self) -> Path:
         return self.root / "mcp_servers.json"
 
+    @property
+    def llm_config_path(self) -> Path:
+        return self.root / "llm_config.json"
+
     def ensure_dirs(self) -> None:
         """按需创建所有运行时基础目录（幂等操作）。"""
         for directory in (

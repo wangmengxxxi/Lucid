@@ -8,6 +8,7 @@ from .dag_api import router as dag_router
 from .event_api import router as event_router
 from .file_api import router as file_router
 from .health_api import router as health_router
+from .llm_api import router as llm_router
 from .mcp_api import router as mcp_router
 from .memory_api import router as memory_router
 from .metrics_api import router as metrics_router
@@ -46,3 +47,6 @@ api_router.include_router(file_router)
 
 # Phase 5B: 后台长任务运行态查询、取消、插话纠偏与断点续跑
 api_router.include_router(run_router)
+
+# Phase 6D: 多方案大模型配置（API Key / Base URL / Model）与连通性探测
+api_router.include_router(llm_router)

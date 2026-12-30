@@ -23,6 +23,7 @@ from lucid.config import (
     AppSettings,
     DatabaseManager,
     WorkspacePaths,
+    build_allowed_origins,
     get_settings,
     is_host_allowed,
     is_origin_allowed,
@@ -46,6 +47,7 @@ from lucid.core import (
     create_delegate_dag_tool,
     create_memory_chat_model,
     get_builtin_tools,
+    get_workspace_tool_descriptors,
 )
 from lucid.mcp import MCPManager, ToolDescriptor
 from lucid.memory import (
@@ -82,6 +84,7 @@ from lucid.service import (
     ApprovalService,
     ChatService,
     InMemoryRunStore,
+    LLMConfigService,
     MemoryService,
     PostgresRunStore,
     PostgresSessionStore,
@@ -116,6 +119,8 @@ class RuntimeDependencies:
     llm_resolver: Optional[Callable[[], BaseChatModel]] = None
     memory_llm_resolver: Optional[Callable[[], BaseChatModel]] = None
     planner_llm_resolver: Optional[Callable[[], BaseChatModel]] = None
+    llm_config_service: Optional[LLMConfigService] = None
+    probe_model_factory: Optional[Callable[..., BaseChatModel]] = None
     tools: Optional[Sequence[BaseTool | ToolDescriptor]] = None
     mcp_manager: Optional[MCPManager] = None
     skill_registry: Optional[SkillRegistry] = None
@@ -269,6 +274,21 @@ def create_app(
         cached_llm: list[BaseChatModel] = []
         cached_mem_llm: list[BaseChatModel] = []
 
+        def _invalidate_llm_cache() -> None:
+            cached_llm.clear()
+            cached_mem_llm.clear()
+
+        llm_config_service = (
+            deps.llm_config_service
+            if (deps is not None and deps.llm_config_service is not None)
+            else LLMConfigService(
+                settings=resolved_settings,
+                paths=paths,
+                on_change=_invalidate_llm_cache,
+                probe_model_factory=(deps.probe_model_factory if deps is not None else None),
+            )
+        )
+
         def default_llm_resolver() -> BaseChatModel:
             if not cached_llm:
                 cached_llm.append(create_chat_model(resolved_settings))
@@ -325,6 +345,7 @@ def create_app(
 
         load_skill_tool = skill_registry.create_load_skill_tool()
         memory_tools = create_memory_tools(memory_service)
+        workspace_tool_descriptors = get_workspace_tool_descriptors()
         scheduler_tool_descriptors: list[ToolDescriptor] = []
         enable_memory_tools = deps.enable_memory_tools if deps is not None else True
         enable_dag = deps.enable_dag if deps is not None else True
@@ -360,6 +381,7 @@ def create_app(
                 )
                 for t in get_builtin_tools()
             ]
+            combined.extend(workspace_tool_descriptors)
             if enable_memory_tools:
                 combined.extend(
                     ToolDescriptor(
@@ -400,7 +422,7 @@ def create_app(
             skill_registry=skill_registry if enable_skills else None,
             memory_service=memory_service,
             approval_guard=approval_guard,
-            model_name=resolved_settings.llm_model,
+            model_name=lambda: resolved_settings.llm_model,
             max_steps=resolved_settings.dag_node_max_steps,
             default_timeout_sec=resolved_settings.dag_node_timeout_sec,
             artifact_offload_chars=resolved_settings.artifact_offload_chars,
@@ -446,7 +468,7 @@ def create_app(
             memory_service=memory_service,
             consolidator=consolidator,
             approval_guard=approval_guard,
-            model_name=resolved_settings.llm_model,
+            model_name=lambda: resolved_settings.llm_model,
             trigger_turns=resolved_settings.context_hard_trigger_turns,
             keep_turns=resolved_settings.context_keep_turns,
             max_tokens=hard_max_tokens,
@@ -480,6 +502,7 @@ def create_app(
             dag_orchestrator=dag_orchestrator if enable_dag else None,
             graph=graph,
             run_store=run_store,
+            session_store=session_store,
             notifier=notifier,
             artifact_offload_chars=resolved_settings.artifact_offload_chars,
         )
@@ -517,6 +540,7 @@ def create_app(
 
         app.state.settings = resolved_settings
         app.state.paths = paths
+        app.state.llm_config_service = llm_config_service
         app.state.db_manager = db_manager
         app.state.audit_store = audit_store
         app.state.event_bus = event_bus
@@ -603,7 +627,7 @@ def create_app(
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=resolved_settings.cors_origins,
+        allow_origins=sorted(build_allowed_origins(resolved_settings)),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
