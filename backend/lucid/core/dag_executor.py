@@ -677,8 +677,10 @@ def create_delegate_dag_tool(orchestrator: DAGOrchestrator) -> BaseTool:
         coroutine=_delegate_dag_plan,
         name="delegate_dag_plan",
         description=(
-            "将需要多阶段依赖、多仓库/多主题并行重活或跨多个 Skill 与 MCP 协同的复杂任务，"
-            "委派给动态 DAG 多 Agent 编排引擎并发执行并汇总结果。日常简单问答或单步工具调用切勿使用此工具。"
+            "【多步骤/并行复杂任务首选入口】当用户任务包含 2 个以上可并行拆解的子目标、"
+            "明确要求“并行拆解/分步执行/多路核查再汇总报告”、或存在多阶段前后依赖时，"
+            "优先直接调用此工具交由动态 DAG 多 Agent 编排引擎规划可视化协作图并并发执行，"
+            "不要在主对话里手动堆砌多个零散工具。仅日常简单问答或单步查询跳过此工具。"
         ),
         args_schema=_DelegateDAGArgs,
     )
