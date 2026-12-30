@@ -97,12 +97,21 @@ async def upload_file(
     memory_service: MemoryService = request.app.state.memory_service
     paths.ensure_dirs()
 
-    data = await file.read()
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail=f"文件体积超过上限（最大支持 {MAX_UPLOAD_BYTES // (1024 * 1024)} MB）",
-        )
+    # F5: 分块流式读取并实时熔断，防止超大文件在校验前撑爆内存
+    chunks: list[bytes] = []
+    total_size = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total_size += len(chunk)
+        if total_size > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"文件体积超过上限（最大支持 {MAX_UPLOAD_BYTES // (1024 * 1024)} MB）",
+            )
+        chunks.append(chunk)
+    data = b"".join(chunks)
 
     safe_sid = _safe_segment(session_id, "global")
     safe_orig, suffix = _safe_filename(file.filename or "attachment")

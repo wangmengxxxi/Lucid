@@ -11,6 +11,7 @@ from .health_api import router as health_router
 from .mcp_api import router as mcp_router
 from .memory_api import router as memory_router
 from .metrics_api import router as metrics_router
+from .run_api import router as run_router
 from .session_api import router as session_router
 from .skill_api import router as skill_router
 from .task_api import router as task_router
@@ -42,3 +43,6 @@ api_router.include_router(task_router)
 
 # Phase 5: 会话文件上传与本地附件访问
 api_router.include_router(file_router)
+
+# Phase 5B: 后台长任务运行态查询、取消、插话纠偏与断点续跑
+api_router.include_router(run_router)

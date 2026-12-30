@@ -48,6 +48,9 @@ async def get_session(session_id: str, request: Request) -> ApiResponse[SessionI
 @router.delete("/{session_id}", response_model=ApiResponse[dict[str, bool]], summary="删除会话及关联记录")
 async def delete_session(session_id: str, request: Request) -> ApiResponse[dict[str, bool]]:
     service = _get_chat_service(request)
+    run_manager = getattr(request.app.state, "run_manager", None)
+    if run_manager is not None:
+        await run_manager.delete_by_session(session_id)
     try:
         await service.delete_session(session_id)
     except SessionNotFoundError as exc:

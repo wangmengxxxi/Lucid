@@ -19,7 +19,15 @@ if sys.platform == "win32":
 
 from lucid import __version__
 from lucid.api import api_router
-from lucid.config import AppSettings, DatabaseManager, WorkspacePaths, get_settings
+from lucid.config import (
+    AppSettings,
+    DatabaseManager,
+    WorkspacePaths,
+    get_settings,
+    is_host_allowed,
+    is_origin_allowed,
+    verify_api_token,
+)
 from lucid.core import (
     ApprovalGuard,
     ApprovalStore,
@@ -73,8 +81,12 @@ from lucid.schemas import ApiResponse, RiskLevel
 from lucid.service import (
     ApprovalService,
     ChatService,
+    InMemoryRunStore,
     MemoryService,
+    PostgresRunStore,
     PostgresSessionStore,
+    RunManager,
+    RunStore,
     SessionStore,
 )
 from lucid.skills import SkillRegistry
@@ -98,6 +110,7 @@ class RuntimeDependencies:
     dag_store: Optional[DAGRunStore] = None
     approval_store: Optional[ApprovalStore] = None
     task_store: Optional[TaskStore] = None
+    run_store: Optional[RunStore] = None
     notifier: Optional[DesktopNotifier] = None
     event_bus: Optional[EventBus] = None
     llm_resolver: Optional[Callable[[], BaseChatModel]] = None
@@ -162,6 +175,7 @@ def create_app(
             dag_store: DAGRunStore = deps.dag_store or InMemoryDAGRunStore()
             approval_store: ApprovalStore = deps.approval_store or InMemoryApprovalStore()
             task_store: TaskStore = deps.task_store or InMemoryTaskStore()
+            run_store: RunStore = deps.run_store or InMemoryRunStore()
             notifier: DesktopNotifier = deps.notifier or InMemoryNotifier()
         else:
             managed_db = DatabaseManager(resolved_settings)
@@ -212,6 +226,11 @@ def create_app(
                 if (deps is not None and deps.task_store is not None)
                 else PostgresTaskStore(managed_db.pool)
             )
+            run_store = (
+                deps.run_store
+                if (deps is not None and deps.run_store is not None)
+                else PostgresRunStore(managed_db.pool)
+            )
             notifier = (
                 deps.notifier
                 if (deps is not None and deps.notifier is not None)
@@ -239,7 +258,11 @@ def create_app(
         if deps is not None and deps.mcp_manager is not None:
             mcp_manager = deps.mcp_manager
         else:
-            mcp_manager = MCPManager(paths, seed_defaults=enable_mcp)
+            mcp_manager = MCPManager(
+                paths,
+                seed_defaults=enable_mcp,
+                allow_shell_commands=resolved_settings.mcp_allow_shell_commands,
+            )
         if enable_mcp:
             await mcp_manager.startup()
 
@@ -402,7 +425,10 @@ def create_app(
                         source="builtin",
                         raw_name="delegate_dag_plan",
                         risk_level=RiskLevel.READ_ONLY,
-                        timeout_sec=max(180, resolved_settings.dag_node_timeout_sec * 3),
+                        timeout_sec=max(
+                            resolved_settings.long_run_timeout_sec,
+                            resolved_settings.dag_node_timeout_sec * 3,
+                        ),
                     )
                 )
             return items
@@ -442,6 +468,7 @@ def create_app(
             llm_resolver=llm_resolver,
             prompt_builder=prompt_builder,
             settings=resolved_settings,
+            paths=paths,
         )
         approval_service = ApprovalService(
             approval_store=approval_store,
@@ -452,6 +479,7 @@ def create_app(
             memory_service=memory_service,
             dag_orchestrator=dag_orchestrator if enable_dag else None,
             graph=graph,
+            run_store=run_store,
             notifier=notifier,
             artifact_offload_chars=resolved_settings.artifact_offload_chars,
         )
@@ -474,6 +502,19 @@ def create_app(
         scheduler_tool_descriptors.extend(create_scheduler_tool_descriptors(scheduler))
         scheduler.start()
 
+        run_manager = RunManager(
+            run_store=run_store,
+            chat_service=chat_service,
+            event_bus=event_bus,
+            audit_store=audit_store,
+            message_store=message_store,
+            notifier=notifier,
+            long_run_timeout_sec=resolved_settings.long_run_timeout_sec,
+            heartbeat_sec=resolved_settings.long_run_heartbeat_sec,
+            notify_threshold_sec=resolved_settings.long_run_notify_threshold_sec,
+        )
+        await run_manager.startup_recover()
+
         app.state.settings = resolved_settings
         app.state.paths = paths
         app.state.db_manager = db_manager
@@ -489,6 +530,8 @@ def create_app(
         app.state.approval_guard = approval_guard
         app.state.approval_service = approval_service
         app.state.task_store = task_store
+        app.state.run_store = run_store
+        app.state.run_manager = run_manager
         app.state.scheduler = scheduler
         app.state.notifier = notifier
         app.state.chat_service = chat_service
@@ -506,6 +549,7 @@ def create_app(
         try:
             yield
         finally:
+            await run_manager.shutdown(timeout=4.0)
             await scheduler.stop()
             await chat_service.drain_background_tasks(timeout=5.0)
             if enable_mcp:
@@ -523,6 +567,39 @@ def create_app(
 
     app.state.settings = resolved_settings
     app.state.paths = paths
+
+    # H1: 本地安全边界中间件（防 DNS Rebinding、跨站简单请求 CSRF 与可选 API Token 强制校验）
+    @app.middleware("http")
+    async def local_security_middleware(request: Request, call_next: Callable[[Request], Any]) -> Any:
+        if request.method == "OPTIONS":
+            return await call_next(request)
+
+        if not is_host_allowed(request.headers.get("host"), resolved_settings):
+            body = ApiResponse.fail(message="安全拦截：拒绝未授权 Host 请求", code=403)
+            return JSONResponse(status_code=403, content=body.model_dump())
+
+        origin = request.headers.get("origin")
+        if origin and not is_origin_allowed(origin, resolved_settings):
+            body = ApiResponse.fail(message="安全拦截：拒绝未授权跨站 Origin 请求", code=403)
+            return JSONResponse(status_code=403, content=body.model_dump())
+
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site == "cross-site" and (not origin or not is_origin_allowed(origin, resolved_settings)):
+            body = ApiResponse.fail(message="安全拦截：拒绝跨站请求（CSRF 防护）", code=403)
+            return JSONResponse(status_code=403, content=body.model_dump())
+
+        if request.url.path.startswith("/api/"):
+            allow_query_token = request.method == "GET" and request.url.path.startswith("/api/files/")
+            query_token = request.query_params.get("token") if allow_query_token else None
+            if not verify_api_token(
+                settings=resolved_settings,
+                headers=request.headers,
+                query_token=query_token,
+            ):
+                body = ApiResponse.fail(message="未授权访问：缺少或无效的本地 API Token", code=401)
+                return JSONResponse(status_code=401, content=body.model_dump())
+
+        return await call_next(request)
 
     app.add_middleware(
         CORSMiddleware,
