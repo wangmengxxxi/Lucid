@@ -21,6 +21,11 @@ class EventType(StrEnum):
     TOOL_RESULT = "tool_result"
     AI_MESSAGE = "ai_message"
     SYSTEM_ACTION = "system_action"
+    # Phase 4A: 动态 DAG 多 Agent 编排事件
+    DAG_PLAN_CREATED = "dag_plan_created"
+    DAG_NODE_STARTED = "dag_node_started"
+    DAG_NODE_COMPLETED = "dag_node_completed"
+    DAG_REPLANNED = "dag_replanned"
 
 
 class MemoryRecallItem(BaseModel):
@@ -30,6 +35,9 @@ class MemoryRecallItem(BaseModel):
     source: str = Field(..., min_length=1, description="记忆来源（profile / fact / episode）")
     snippet: str = Field(..., min_length=1, description="召回内容摘要")
     score: Optional[float] = Field(default=None, ge=0.0, description="相关性评分（可选）")
+    entity: Optional[str] = Field(default=None, description="关联主体（可选）")
+    has_conflict: bool = Field(default=False, description="是否存在待审核的冲突变更提案")
+    conflict_hint: Optional[str] = Field(default=None, description="冲突简短说明（供前端高亮）")
 
 
 class LucidEvent(BaseModel):

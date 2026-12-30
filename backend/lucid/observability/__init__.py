@@ -3,7 +3,7 @@
 from .audit_store import AuditEventStore, InMemoryAuditStore, PostgresAuditStore
 from .event_bus import EventBus
 from .recorder import RunEventRecorder
-from .redactor import redact_value
+from .redactor import contains_sensitive_secret, redact_text_secrets, redact_value
 
 __all__ = [
     "AuditEventStore",
@@ -11,5 +11,7 @@ __all__ = [
     "InMemoryAuditStore",
     "PostgresAuditStore",
     "RunEventRecorder",
+    "contains_sensitive_secret",
+    "redact_text_secrets",
     "redact_value",
 ]
