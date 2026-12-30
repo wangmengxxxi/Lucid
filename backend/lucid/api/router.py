@@ -6,6 +6,7 @@ from .approval_api import router as approval_router
 from .chat_api import router as chat_router
 from .dag_api import router as dag_router
 from .event_api import router as event_router
+from .file_api import router as file_router
 from .health_api import router as health_router
 from .mcp_api import router as mcp_router
 from .memory_api import router as memory_router
@@ -38,3 +39,6 @@ api_router.include_router(dag_router)
 # Phase 4B: HITL 风险分级审批门控与主动心跳定时调度
 api_router.include_router(approval_router)
 api_router.include_router(task_router)
+
+# Phase 5: 会话文件上传与本地附件访问
+api_router.include_router(file_router)

@@ -372,6 +372,23 @@ class MemoryService:
     async def list_artifacts(self, *, session_id: Optional[str] = None, limit: int = 50) -> list[ArtifactMeta]:
         return await self._artifacts.list_artifacts(session_id=session_id, limit=limit)
 
+    async def save_text_artifact(
+        self,
+        *,
+        session_id: str,
+        content: str,
+        source_tool: str = "user_upload",
+        title: str = "",
+        content_type: str = "text/plain",
+    ) -> ArtifactMeta:
+        return await self._artifacts.save_text(
+            session_id=session_id,
+            content=content,
+            source_tool=source_tool,
+            title=title,
+            content_type=content_type,
+        )
+
     async def get_artifact_meta(self, artifact_id: str) -> Optional[ArtifactMeta]:
         return await self._artifacts.get_meta(artifact_id)
 
