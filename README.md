@@ -31,8 +31,9 @@
 - [x] Phase 3：四层长短期记忆系统（`profile.md` + PG `facts`/`episodes` 权威分级与冲突裁决 + `pg_trgm`/`pgvector` 混合检索降级 + 全量消息解耦 + L0-L3 渐进压缩 + Artifact 大引用）
 - [x] Phase 4A：动态 DAG 多 Agent 编排 + 多 Skill 显式预装 + 多 MCP 最小权限沙盒（主管家自升维 + 显式 `execution_mode`、Kahn 无环校验、`asyncio` 并发调度、条件跳过与有界局部 Replan、`lucid_dag_runs` 回放）
 - [x] Phase 4B：HITL 风险审批门控（PG 显式状态机 + `approve / edit_and_approve / reject` + Schema 二次校验 + 记忆冲突警示 + DAG 节点级恢复）+ 主动心跳定时调度器（零依赖 5 段 Cron + `misfire_policy` + 任务专属会话与独立执行链路）+ Windows 原生桌面通知（`winotify`）
-- [x] Phase 5：本地 Web 控制台（Codex 黑白极简对话工作台 + 高质感瓷白/曜石黑液态玻璃 + 液态水银思考动效 + 透明审计条与 Lucid Trace 审计台 + 全链路文件上传 + 悬浮「管家设置」弹窗）
-- [ ] Phase 6：Tauri 2（Rust）桌面客户端封装
+- [x] Phase 5：本地 Web 控制台（Codex 黑白极简对话工作台 + 高质感瓷白/曜石黑液态玻璃 + 蔚来 NOMI 动态眨眼头像 + 透明审计条与 Lucid Trace 审计台 + 全链路文件上传 + 热插拔添加/JSON导入 MCP + 悬浮「管家设置」弹窗）
+- [x] Phase 5B：后台长任务引擎（PG `lucid_runs` 持久化 + `RunManager` 解耦后台执行与 WebSocket + 刷新/切会话无缝重连 + 多会话并发后台执行 + 运行中「追加引导」与安全取消 + 重启自愈与 DAG 节点级断点续跑 + 长任务完成桌面弹窗）
+- [ ] Phase 6：Tauri 2（Rust）桌面客户端封装（原生文件夹挂载安全读写 + 系统托盘常驻 + 全局快捷键 + 后端托管）
 
 ## 后端快速启动（Phase 4 完整闭环）
 
@@ -55,6 +56,7 @@ cd backend
 - `POST / GET / DELETE /api/sessions`（支持 `session_type=chat|task` 分区）& `GET /api/sessions/{session_id}/messages` — 多会话管理与独立全量历史消息
 - `POST /api/sessions/{session_id}/chat` & `WS /api/ws/{session_id}` — 同步/流式对话（支持 `execution_mode=auto|direct|dag`）
 - `GET /api/dags` & `GET /api/dags/{dag_run_id}` & `POST /api/dags/plan-preview` — 动态 DAG 执行轨迹回放与 Planner 预览
+- `GET /api/runs` & `GET /api/runs/{run_id}` & `POST /api/runs/{run_id}/steer|cancel|resume` — 后台长任务状态快照、运行中插话纠偏、安全停止与断点续跑
 - `GET /api/approvals` & `GET /api/approvals/{approval_id}` & `POST /api/approvals/{approval_id}/resolve` — 全局 HITL 审批收件箱与三态裁决（含 `edit_and_approve`）
 - `GET / POST / PATCH / DELETE /api/tasks` & `POST /api/tasks/{task_id}/trigger` & `POST /api/tasks/tick` — 主动定时任务（`once/interval/cron` + `misfire_policy`）管理与调试触发
 - `GET /api/sessions/{session_id}/events` & `GET /api/runs/{run_id}/events` — 全链路透明审计回放
