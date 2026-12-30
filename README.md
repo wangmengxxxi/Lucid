@@ -31,7 +31,7 @@
 - [x] Phase 3：四层长短期记忆系统（`profile.md` + PG `facts`/`episodes` 权威分级与冲突裁决 + `pg_trgm`/`pgvector` 混合检索降级 + 全量消息解耦 + L0-L3 渐进压缩 + Artifact 大引用）
 - [x] Phase 4A：动态 DAG 多 Agent 编排 + 多 Skill 显式预装 + 多 MCP 最小权限沙盒（主管家自升维 + 显式 `execution_mode`、Kahn 无环校验、`asyncio` 并发调度、条件跳过与有界局部 Replan、`lucid_dag_runs` 回放）
 - [x] Phase 4B：HITL 风险审批门控（PG 显式状态机 + `approve / edit_and_approve / reject` + Schema 二次校验 + 记忆冲突警示 + DAG 节点级恢复）+ 主动心跳定时调度器（零依赖 5 段 Cron + `misfire_policy` + 任务专属会话与独立执行链路）+ Windows 原生桌面通知（`winotify`）
-- [ ] Phase 5：本地 Web 控制台
+- [x] Phase 5：本地 Web 控制台（Codex 黑白极简对话工作台 + 高质感瓷白/曜石黑液态玻璃 + 液态水银思考动效 + 透明审计条与 Lucid Trace 审计台 + 全链路文件上传 + 悬浮「管家设置」弹窗）
 - [ ] Phase 6：Tauri 2（Rust）桌面客户端封装
 
 ## 后端快速启动（Phase 4 完整闭环）
@@ -67,3 +67,22 @@ cd backend
 - `GET /api/memories/artifacts` & `GET /api/memories/artifacts/{artifact_id}` & `POST /api/memories/artifacts/{artifact_id}/pin` — 大输出引用透明查阅与置顶保护
 - `GET /api/memories/revisions` & `GET /api/memories/stats` & `POST /api/memories/consolidate/{session_id}` — 修订审计、记忆统计与手动提炼
 - `GET /api/metrics/tools` — 基于 PG 审计表的工具调用次数、成功率与平均耗时实时报表
+
+## 前端 Web 控制台快速启动（Phase 5）
+
+```powershell
+# 终端 1：启动后端服务（监听 http://127.0.0.1:8765）
+cd backend
+.\.venv\Scripts\python.exe -m lucid.main
+
+# 终端 2：启动本地 Web 控制台（监听 http://127.0.0.1:5173，自动代理 /api 与 WebSocket 至 8765）
+cd frontend
+npm install
+npm run dev
+```
+
+浏览器打开 `http://127.0.0.1:5173/` 即可体验：
+- **Codex 黑白极简质感（默认瓷白宣纸浅色 + 一键曜石纯黑深色）**：高反差墨黑/月白液态玻璃交互，保留细腻毛玻璃质感与液态水银思考光球、银霜扫光、呼吸流光边框与黑白流光 DAG 动效；
+- **「透明审计 · Lucid Trace」核心体验**：顶栏常驻「透明审计」计数胶囊；每条 AI 回复上方内联展示单行透明审计摘要（步数/耗时/工具/记忆/协作/拦截），点击原地展开明细，点击「完整审计 ›」滑出右侧透明审计台（含 4 宫格指标卡、分类快筛与脱敏审计 JSON 导出）；
+- **全链路文件上传**：支持点击回形针、全窗口拖拽与 `Ctrl+V` 粘贴上传代码/文档/日志/图片，文本自动归档为可审计证据，点击附件药丸即可侧滑查阅原文；
+- **对话直控一切 + 悬浮「管家设置」弹窗**：内部自动决策编排，自然语言直接安排定时提醒与记忆更新，敏感操作内嵌表单式确认卡片，低频管理统一收纳于左下角「管家设置」弹窗。
