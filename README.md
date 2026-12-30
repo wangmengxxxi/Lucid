@@ -9,7 +9,7 @@
 区别于“黑盒全自动执行”或“关掉终端就失联”的传统 Agent，Lucid 将**透明可观测**作为第一设计原则：
 
 1. **行动透明（Observable Execution）**：每一轮思考、记忆召回、MCP 工具调用参数与返回结果，均以结构化事件流实时可见、可回溯。
-2. **记忆透明（Inspectable Memory）**：长期画像、联系人/项目事实、历史情景记忆全部存储在本地（Markdown + SQLite），人类随时可查看、编辑、删除。
+2. **记忆透明（Inspectable Memory）**：长期画像、联系人/项目事实、历史情景记忆与大内容引用全部存储在本地（Markdown + PostgreSQL），人类随时可查看、编辑、锁定、裁决冲突与删除。
 3. **控制透明（Controllable Autonomy）**：只读任务（如定时搜资料、下午三点让 Codex 做只读代码审查）静默执行并主动推送结果；外部副作用动作（如发邮件、修改代码、删除任务）触发人工确认后再放行。
 
 ## 技术选型总览
@@ -28,29 +28,42 @@
 - [x] Phase 0：Python 后端基础骨架搭建（强类型配置、PostgreSQL 配置、透明事件契约、FastAPI 启动与单元测试）
 - [x] Phase 1：核心对话大脑 + 透明事件流（PG 16 自动建库/连接池、`AsyncPostgresSaver`、WebSocket 流式对话与审计回放）
 - [x] Phase 2：原生 MCP 接入（搜索 / 邮件 / Codex / Claude Code / Antigravity 本地 MCP + 可选 Playwright 浏览器模板）+ 渐进式 Skill 机制 + 工具路由与并发执行 + 成功率指标与评测集
-- [ ] Phase 3：四层长短期记忆系统（PostgreSQL + pgvector 混合检索）
-- [ ] Phase 4：多 Agent DAG 编排 + 主动心跳调度 + 审批门控（HITL）+ 桌面通知
+- [x] Phase 3：四层长短期记忆系统（`profile.md` + PG `facts`/`episodes` 权威分级与冲突裁决 + `pg_trgm`/`pgvector` 混合检索降级 + 全量消息解耦 + L0-L3 渐进压缩 + Artifact 大引用）
+- [x] Phase 4A：动态 DAG 多 Agent 编排 + 多 Skill 显式预装 + 多 MCP 最小权限沙盒（主管家自升维 + 显式 `execution_mode`、Kahn 无环校验、`asyncio` 并发调度、条件跳过与有界局部 Replan、`lucid_dag_runs` 回放）
+- [x] Phase 4B：HITL 风险审批门控（PG 显式状态机 + `approve / edit_and_approve / reject` + Schema 二次校验 + 记忆冲突警示 + DAG 节点级恢复）+ 主动心跳定时调度器（零依赖 5 段 Cron + `misfire_policy` + 任务专属会话与独立执行链路）+ Windows 原生桌面通知（`winotify`）
 - [ ] Phase 5：本地 Web 控制台
 - [ ] Phase 6：Tauri 2（Rust）桌面客户端封装
 
-## 后端快速启动（Phase 2）
+## 后端快速启动（Phase 4 完整闭环）
 
 ```powershell
 cd backend
 # 1. 复制 .env.example 为 .env，填入 PostgreSQL 连接串与模型 API Key
-# 2. 运行全部单元测试（含真实 stdio FastMCP 故障隔离与并发验证）
+# 2. 运行全部单元测试与 PostgreSQL 16 集成测试（39 项）
 .\.venv\Scripts\python.exe -m pytest -v
-# 3. 运行多 MCP + 多 Skill 路由准确率评测（直连配置的模型）
+# 3. 运行 Phase 3 记忆质量评测 & Phase 4A 动态 DAG 编排评测
+.\.venv\Scripts\python.exe tests\eval\eval_memory_quality.py
+.\.venv\Scripts\python.exe tests\eval\eval_dag_orchestration.py
+# 4. 运行多 MCP + 多 Skill 路由准确率评测（直连配置的模型）
 .\.venv\Scripts\python.exe tests\eval\eval_tool_routing.py
-# 4. 启动本地常驻服务（首次启动自动初始化数据库、默认 4 组本地 MCP 与 2 个示例 Skill）
+# 5. 启动本地常驻服务（首次启动自动初始化数据库、pg_trgm/pgvector 扩展、默认 MCP/Skill、核心画像与主动心跳协程）
 .\.venv\Scripts\python.exe -m lucid.main
 ```
 
 启动后可访问 Swagger 文档 `http://127.0.0.1:8765/docs`，当前已开放核心接口：
 - `GET /api/health` — 健康检查与 PG 实时连通状态
-- `POST / GET / DELETE /api/sessions` & `GET /api/sessions/{session_id}/messages` — 多会话管理与历史消息
-- `POST /api/sessions/{session_id}/chat` & `WS /api/ws/{session_id}` — 同步调试与双向实时流式对话
+- `POST / GET / DELETE /api/sessions`（支持 `session_type=chat|task` 分区）& `GET /api/sessions/{session_id}/messages` — 多会话管理与独立全量历史消息
+- `POST /api/sessions/{session_id}/chat` & `WS /api/ws/{session_id}` — 同步/流式对话（支持 `execution_mode=auto|direct|dag`）
+- `GET /api/dags` & `GET /api/dags/{dag_run_id}` & `POST /api/dags/plan-preview` — 动态 DAG 执行轨迹回放与 Planner 预览
+- `GET /api/approvals` & `GET /api/approvals/{approval_id}` & `POST /api/approvals/{approval_id}/resolve` — 全局 HITL 审批收件箱与三态裁决（含 `edit_and_approve`）
+- `GET / POST / PATCH / DELETE /api/tasks` & `POST /api/tasks/{task_id}/trigger` & `POST /api/tasks/tick` — 主动定时任务（`once/interval/cron` + `misfire_policy`）管理与调试触发
 - `GET /api/sessions/{session_id}/events` & `GET /api/runs/{run_id}/events` — 全链路透明审计回放
 - `GET / POST / PATCH / DELETE /api/mcp/servers` & `POST /api/mcp/reload` — MCP 声明式热管理与状态监控
 - `GET / PATCH /api/skills` & `POST /api/skills/reload` — 渐进式 Skill（`SKILL.md`）查看、在线编辑与热扫描
+- `GET / PUT /api/memories/profile` — 核心常驻画像（`profile.md`）查看与在线编辑
+- `GET / POST / PATCH / DELETE /api/memories/facts` — L3 精确事实增删改与防覆写锁定
+- `GET /api/memories/conflicts` & `POST /api/memories/conflicts/{fact_id}/resolve` — 记忆冲突提案审核与三选一裁决
+- `GET / POST / PATCH / DELETE /api/memories/episodes` & `GET /api/memories/search` — L4 情景记忆管理与混合检索调试
+- `GET /api/memories/artifacts` & `GET /api/memories/artifacts/{artifact_id}` & `POST /api/memories/artifacts/{artifact_id}/pin` — 大输出引用透明查阅与置顶保护
+- `GET /api/memories/revisions` & `GET /api/memories/stats` & `POST /api/memories/consolidate/{session_id}` — 修订审计、记忆统计与手动提炼
 - `GET /api/metrics/tools` — 基于 PG 审计表的工具调用次数、成功率与平均耗时实时报表
