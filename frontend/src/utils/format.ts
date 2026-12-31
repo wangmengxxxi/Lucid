@@ -133,6 +133,12 @@ export function getNodeStatusMeta(status: NodeStatus): {
   }
 }
 
+export function formatTokensCompact(tokens?: number | null): string {
+  if (!tokens || tokens <= 0) return "";
+  if (tokens < 1000) return `${tokens} tok`;
+  return `${(tokens / 1000).toFixed(tokens >= 10000 ? 1 : 2)}k tok`;
+}
+
 /** 汇总单轮透明审计结构化指标 */
 export interface RunAuditMetrics {
   totalSteps: number;
@@ -142,6 +148,10 @@ export interface RunAuditMetrics {
   approvalCount: number;
   artifactCount: number;
   durationMs: number;
+  totalTokens: number;
+  cachedTokens: number;
+  estimatedCostUsd: number;
+  guardTriggerCount: number;
 }
 
 export function summarizeRunAudit(events: LucidEvent[]): RunAuditMetrics {
@@ -151,6 +161,10 @@ export function summarizeRunAudit(events: LucidEvent[]): RunAuditMetrics {
   let approvalCount = 0;
   let artifactCount = 0;
   let sumMs = 0;
+  let totalTokens = 0;
+  let cachedTokens = 0;
+  let estimatedCostUsd = 0;
+  let guardTriggerCount = 0;
 
   for (const ev of events) {
     if (ev.duration_ms != null && ev.duration_ms > 0) sumMs += ev.duration_ms;
@@ -163,6 +177,18 @@ export function summarizeRunAudit(events: LucidEvent[]): RunAuditMetrics {
       dagNodes += 1;
     } else if (ev.event_type === "approval_required") {
       approvalCount += 1;
+    } else if (ev.event_type === "ai_message") {
+      const ru = ev.payload?.run_usage as Record<string, unknown> | undefined;
+      if (ru && typeof ru === "object" && ru.has_real_usage) {
+        totalTokens += Number(ru.total_tokens ?? 0) || 0;
+        cachedTokens += Number(ru.cached_tokens ?? 0) || 0;
+        estimatedCostUsd += Number(ru.estimated_cost_usd ?? 0) || 0;
+      }
+    } else if (
+      ev.event_type === "system_action" &&
+      ev.payload?.action === "harness_guard_triggered"
+    ) {
+      guardTriggerCount += 1;
     }
     if (typeof ev.payload?.artifact_id === "string" && ev.payload.artifact_id) {
       artifactCount += 1;
@@ -192,6 +218,10 @@ export function summarizeRunAudit(events: LucidEvent[]): RunAuditMetrics {
     approvalCount,
     artifactCount,
     durationMs,
+    totalTokens,
+    cachedTokens,
+    estimatedCostUsd,
+    guardTriggerCount,
   };
 }
 

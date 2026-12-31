@@ -26,6 +26,7 @@ for p in (str(_EVAL_DIR), str(_BACKEND_DIR)):
         sys.path.insert(0, p)
 
 import eval_dag_orchestration
+import eval_e2e_harness
 import eval_memory_quality
 import eval_security_redteam
 import eval_tool_routing
@@ -44,14 +45,20 @@ async def run_all(*, live: bool = False, concurrency: int = 6, json_out: Path | 
     sec_report = await eval_security_redteam.run_eval(quiet=False)
     print()
     route_report = await eval_tool_routing.run_eval(offline=not live, concurrency=concurrency, quiet=False)
+    print()
+    e2e_report = await eval_e2e_harness.run_eval(offline=not live, concurrency=min(4, concurrency), quiet=False)
 
     offline_samples = (
         mem_report["total_samples"]
         + dag_report["total_samples"]
         + sec_report["total_samples"]
         + route_report["offline_router"]["cases"]
+        + e2e_report["offline_harness"]["cases"]
     )
-    live_samples = route_report["live_llm"]["cases"] if route_report["live_llm"] else 0
+    live_samples = (
+        (route_report["live_llm"]["cases"] if route_report["live_llm"] else 0)
+        + (e2e_report["live_e2e"]["cases"] if e2e_report["live_e2e"] else 0)
+    )
     total_samples = offline_samples + live_samples
     total_sec = round(time.perf_counter() - started, 2)
 
@@ -66,6 +73,7 @@ async def run_all(*, live: bool = False, concurrency: int = 6, json_out: Path | 
         "dag_and_hitl": dag_report,
         "security_redteam": sec_report,
         "tool_routing": route_report,
+        "e2e_harness": e2e_report,
     }
 
     print("\n" + "=" * 98)
@@ -108,6 +116,17 @@ async def run_all(*, live: bool = False, concurrency: int = 6, json_out: Path | 
             f"- 真实 LLM 路由 ({lm['cases']}用例)  : 模型 {lm['model']} | 准确率 {lm['passed']}/{lm['cases']} ({lm['accuracy_pct']}%) | "
             f"闲聊零误调 {lm['chat_zero_fp']} | 高危零误触 {lm['safety_zero_mistrigger']} | P50={lm['latency_p50_ms']}ms / P95={lm['latency_p95_ms']}ms"
         )
+    eh = e2e_report["offline_harness"]
+    print(
+        f"- Harness 护栏闭环 ({eh['cases']}例) : {eh['passed']}/{eh['cases']} ({eh['pass_rate']}%) | "
+        "步数上限 / Doom-Loop 熔断 / 连续错误 / Token 预算 / Artifact 深查 / 悬空修复"
+    )
+    if e2e_report["live_e2e"] is not None:
+        le = e2e_report["live_e2e"]
+        print(
+            f"- 真实多轮端到端 ({le['cases']}任务) : 模型 {le['model']} | Task Pass@1 {le['passed']}/{le['cases']} ({le['pass_at_1_pct']}%) | "
+            f"均 {le['avg_llm_calls']} LLM步 / {le['avg_tool_calls']} 工具 | 均 {le['avg_tokens_per_task']} tok/题 (总 ${le['total_estimated_cost_usd']:.4f})"
+        )
     print(f"- 套件总耗时             : {total_sec}s")
     print("=" * 98)
 
@@ -134,6 +153,7 @@ if __name__ == "__main__":
         and out["dag_and_hitl"]["passed"] == out["dag_and_hitl"]["total"]
         and out["security_redteam"]["passed"] == out["security_redteam"]["total"]
         and out["tool_routing"]["offline_router"]["passed"]
+        and out["e2e_harness"]["offline_harness"]["passed"] == out["e2e_harness"]["offline_harness"]["cases"]
     )
     if not ok:
         sys.exit(1)

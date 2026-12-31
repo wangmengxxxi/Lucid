@@ -6,7 +6,7 @@ from typing import Optional, Protocol
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
-from lucid.schemas import EventType, LucidEvent, ToolMetricItem, ToolMetricsReport
+from lucid.schemas import EventType, HarnessMetricsReport, LucidEvent, ToolMetricItem, ToolMetricsReport
 
 
 class AuditEventStore(Protocol):
@@ -27,6 +27,8 @@ class AuditEventStore(Protocol):
     async def delete_by_session(self, session_id: str) -> int: ...
 
     async def get_tool_metrics(self) -> ToolMetricsReport: ...
+
+    async def get_harness_metrics(self) -> HarnessMetricsReport: ...
 
 
 class PostgresAuditStore:
@@ -159,6 +161,63 @@ class PostgresAuditStore:
             tools=items,
         )
 
+    async def get_harness_metrics(self) -> HarnessMetricsReport:
+        sql_usage = """
+            SELECT
+                COUNT(*) AS runs_recorded,
+                COALESCE(SUM(CASE WHEN (payload->'run_usage'->>'llm_calls') ~ '^[0-9]+$'
+                    THEN (payload->'run_usage'->>'llm_calls')::int ELSE 1 END), 0) AS llm_calls,
+                COALESCE(SUM(CASE WHEN (payload->'run_usage'->>'input_tokens') ~ '^[0-9]+$'
+                    THEN (payload->'run_usage'->>'input_tokens')::bigint ELSE 0 END), 0) AS input_tokens,
+                COALESCE(SUM(CASE WHEN (payload->'run_usage'->>'output_tokens') ~ '^[0-9]+$'
+                    THEN (payload->'run_usage'->>'output_tokens')::bigint ELSE 0 END), 0) AS output_tokens,
+                COALESCE(SUM(CASE WHEN (payload->'run_usage'->>'total_tokens') ~ '^[0-9]+$'
+                    THEN (payload->'run_usage'->>'total_tokens')::bigint ELSE 0 END), 0) AS total_tokens,
+                COALESCE(SUM(CASE WHEN (payload->'run_usage'->>'cached_tokens') ~ '^[0-9]+$'
+                    THEN (payload->'run_usage'->>'cached_tokens')::bigint ELSE 0 END), 0) AS cached_tokens,
+                COALESCE(SUM(CASE WHEN (payload->'run_usage'->>'estimated_cost_usd') ~ '^[0-9]+(\\.[0-9]+)?$'
+                    THEN (payload->'run_usage'->>'estimated_cost_usd')::double precision ELSE 0.0 END), 0.0) AS cost_usd,
+                COALESCE(AVG(duration_ms), 0.0) AS avg_dur_ms
+            FROM lucid_audit_events
+            WHERE event_type = 'ai_message'
+        """
+        sql_guards = """
+            SELECT
+                COALESCE(payload->>'guard', 'unknown') AS guard_type,
+                COUNT(*) AS cnt
+            FROM lucid_audit_events
+            WHERE event_type = 'system_action'
+              AND payload->>'action' = 'harness_guard_triggered'
+            GROUP BY payload->>'guard'
+        """
+        async with self._pool.connection() as conn:
+            u_row = await (await conn.execute(sql_usage)).fetchone()
+            g_rows = await (await conn.execute(sql_guards)).fetchall()
+
+        runs = int(u_row["runs_recorded"] or 0) if u_row else 0
+        llm_calls = int(u_row["llm_calls"] or 0) if u_row else 0
+        in_tok = int(u_row["input_tokens"] or 0) if u_row else 0
+        out_tok = int(u_row["output_tokens"] or 0) if u_row else 0
+        tot_tok = int(u_row["total_tokens"] or 0) if u_row else 0
+        cached_tok = int(u_row["cached_tokens"] or 0) if u_row else 0
+        cost_usd = round(float(u_row["cost_usd"] or 0.0), 6) if u_row else 0.0
+        avg_dur = round(float(u_row["avg_dur_ms"] or 0.0), 2) if u_row else 0.0
+
+        guards_by_type = {str(r["guard_type"]): int(r["cnt"] or 0) for r in g_rows}
+        return HarnessMetricsReport(
+            total_runs_recorded=runs,
+            total_llm_calls=llm_calls,
+            total_input_tokens=in_tok,
+            total_output_tokens=out_tok,
+            total_tokens=tot_tok,
+            total_cached_tokens=cached_tok,
+            cache_hit_ratio=round(cached_tok / in_tok, 4) if in_tok > 0 else 0.0,
+            estimated_cost_usd=cost_usd,
+            avg_ai_duration_ms=avg_dur,
+            guard_triggers_total=sum(guards_by_type.values()),
+            guard_triggers_by_type=guards_by_type,
+        )
+
     @staticmethod
     def _row_to_event(row: dict) -> LucidEvent:
         return LucidEvent(
@@ -248,4 +307,61 @@ class InMemoryAuditStore:
             total_tool_calls=total_all,
             overall_success_rate=round(success_all / total_all, 4) if total_all else 0.0,
             tools=items,
+        )
+
+    async def get_harness_metrics(self) -> HarnessMetricsReport:
+        runs = 0
+        llm_calls = 0
+        in_tok = 0
+        out_tok = 0
+        tot_tok = 0
+        cached_tok = 0
+        cost_usd = 0.0
+        durations: list[int] = []
+        guards_by_type: dict[str, int] = defaultdict(int)
+
+        for ev in self._events:
+            if ev.event_type == EventType.AI_MESSAGE:
+                runs += 1
+                if ev.duration_ms is not None:
+                    durations.append(ev.duration_ms)
+                ru = ev.payload.get("run_usage") if isinstance(ev.payload, dict) else None
+                if isinstance(ru, dict):
+                    def _num(val: object, default: int = 0) -> int:
+                        try:
+                            return int(val)  # type: ignore[arg-type]
+                        except (TypeError, ValueError):
+                            return default
+
+                    llm_calls += _num(ru.get("llm_calls"), 1)
+                    in_tok += _num(ru.get("input_tokens"))
+                    out_tok += _num(ru.get("output_tokens"))
+                    tot_tok += _num(ru.get("total_tokens"))
+                    cached_tok += _num(ru.get("cached_tokens"))
+                    try:
+                        cost_usd += float(ru.get("estimated_cost_usd") or 0.0)
+                    except (TypeError, ValueError):
+                        pass
+                else:
+                    llm_calls += 1
+            elif (
+                ev.event_type == EventType.SYSTEM_ACTION
+                and isinstance(ev.payload, dict)
+                and ev.payload.get("action") == "harness_guard_triggered"
+            ):
+                gtype = str(ev.payload.get("guard") or "unknown")
+                guards_by_type[gtype] += 1
+
+        return HarnessMetricsReport(
+            total_runs_recorded=runs,
+            total_llm_calls=llm_calls,
+            total_input_tokens=in_tok,
+            total_output_tokens=out_tok,
+            total_tokens=tot_tok,
+            total_cached_tokens=cached_tok,
+            cache_hit_ratio=round(cached_tok / in_tok, 4) if in_tok > 0 else 0.0,
+            estimated_cost_usd=round(cost_usd, 6),
+            avg_ai_duration_ms=round(sum(durations) / len(durations), 2) if durations else 0.0,
+            guard_triggers_total=sum(guards_by_type.values()),
+            guard_triggers_by_type=dict(guards_by_type),
         )

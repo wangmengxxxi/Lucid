@@ -48,8 +48,8 @@ enabled: true
 # 联网深度调研 SOP（Lucid Skill）
 
 ## 执行步骤
-1. 将用户问题拆解为 1~3 个精准检索词，并发调用 `mcp__web_search__web_search` 获取候选来源。
-2. 对最关键的 1~2 条结果调用 `mcp__web_search__fetch_webpage` 读取正文核实细节，避免只看标题下结论。
+1. 将用户问题拆解为 1~3 个精准检索词，并发调用内置 `web_search`（DeepSeek 原生联网搜索；若未启用可回退 `mcp__web_search__web_search`）获取候选来源。
+2. 对最关键的 1~2 条结果调用内置 `web_fetch`（若未启用可回退 `mcp__web_search__fetch_webpage`）读取正文核实细节，避免只看标题下结论。
 3. 输出结构化结论：核心答案 → 关键依据与对比 → 参考来源链接。
 4. 如检索信息不足或接口不可达，如实告知缺口，禁止编造数据。
 """,

@@ -17,6 +17,7 @@ import type { LucidEvent } from "../types/lucid";
 import {
   EVENT_STYLE_MAP,
   formatDuration,
+  formatTokensCompact,
   getLiveThinkingStage,
   getToneClasses,
   summarizeRunAudit,
@@ -104,6 +105,7 @@ export const ThinkingCapsule: React.FC<ThinkingCapsuleProps> = ({
               <span className="text-[11.5px] font-mono text-[var(--text-secondary)]">
                 {metrics.totalSteps} 步
                 {metrics.durationMs > 0 ? ` · ${formatDuration(metrics.durationMs)}` : ""}
+                {metrics.totalTokens > 0 ? ` · ${formatTokensCompact(metrics.totalTokens)}` : ""}
               </span>
 
               {metrics.memoryCount > 0 && (
@@ -185,6 +187,15 @@ export const ThinkingCapsule: React.FC<ThinkingCapsuleProps> = ({
                 <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10.5px] bg-amber-500/14 text-amber-700 dark:text-amber-300 font-medium">
                   <ShieldAlert className="w-2.5 h-2.5" />
                   拦截确认 {metrics.approvalCount}
+                </span>
+              )}
+              {metrics.guardTriggerCount > 0 && (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10.5px] bg-rose-500/14 text-rose-600 dark:text-rose-300 font-medium"
+                  title="触发了 Harness 步数/死循环/预算安全护栏"
+                >
+                  <ShieldAlert className="w-2.5 h-2.5" />
+                  护栏熔断 {metrics.guardTriggerCount}
                 </span>
               )}
             </div>

@@ -10,6 +10,8 @@ def test_redact_value_masks_secrets_and_truncates_long_strings() -> None:
     raw = {
         "api_key": "sk-secret-123",
         "nested": {"db_password": "pwd", "token": "abc", "safe": "ok"},
+        "input_tokens": 1200,
+        "total_tokens": "not-a-number-secret",
         "long_text": "x" * 100,
     }
     redacted = redact_value(raw, max_str_len=20)
@@ -18,6 +20,8 @@ def test_redact_value_masks_secrets_and_truncates_long_strings() -> None:
     assert redacted["nested"]["db_password"] == "[REDACTED]"
     assert redacted["nested"]["token"] == "[REDACTED]"
     assert redacted["nested"]["safe"] == "ok"
+    assert redacted["input_tokens"] == 1200
+    assert redacted["total_tokens"] == "[REDACTED]"
     assert redacted["long_text"].startswith("x" * 20)
     assert "truncated" in redacted["long_text"]
 

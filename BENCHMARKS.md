@@ -1,29 +1,33 @@
-# Lucid Agent 量化评测基准报告（Benchmarks · 319 样本）
+# Lucid Agent 量化评测基准报告（Benchmarks · 344 样本）
 
-> 本报告的全部指标均由仓库内可复现自动化评测脚本实测生成，覆盖 **259 条确定性离线样本**（零外依、约 3 秒全量回归）与 **60 条真实大模型（`deepseek-chat`）6 路并发端到端路由样本**，合计 **319 条独立评测样本**，涵盖：
+> 本报告的全部指标均由仓库内可复现自动化评测脚本实测生成，覆盖 **269 条确定性离线样本**（零外依、约 3.6 秒全量回归）与 **75 条真实大模型（`deepseek-chat`）并发基准样本（60 条工具路由 + 15 条真实多轮端到端任务）**，合计 **344 条独立评测样本**，涵盖：
 > 1. 四层记忆、多阶段演进链、对抗冲突治理与 16/24 轮四级上下文压缩（118 样本）
 > 2. 动态 DAG 并发编排、有界 Replan、崩溃断点续跑与并发 HITL 非阻塞隔离（35 场景）
 > 3. MCP 沙盒与系统安全红队对抗（46 条真实攻击向量）
 > 4. 36→15 高负载 ToolRouter 剪枝压测（60 条）与真实大模型 6 大类均衡路由（60 条）
+> 5. **Agent Harness 有界护栏与真实多轮端到端 Task Completion（10 离线护栏/状态机场景 + 15 真模型多步闭环任务）**
 
 ## 一键复现方式
 
 ```powershell
 cd backend
 
-# 1. 离线确定性回归套件（零 LLM 费用，259 样本约 3 秒跑完）
+# 1. 离线确定性回归套件（零 LLM 费用，269 样本约 3.6 秒跑完）
 .\.venv\Scripts\python.exe tests\eval\run_all_evals.py --offline
 
-# 2. 全量实测套件（259 离线样本 + 60 条真实大模型 6 并发路由 = 319 样本，约 23 秒）
+# 2. 全量实测套件（269 离线样本 + 60 真模型路由 + 15 真模型多轮端到端任务 = 344 样本）
 .\.venv\Scripts\python.exe tests\eval\run_all_evals.py --live --concurrency 6
+
+# 3. 单独运行多轮端到端 Agent Harness 基准（10 离线护栏 + 15 真模型多步闭环）
+.\.venv\Scripts\python.exe tests\eval\eval_e2e_harness.py --concurrency 5
 ```
 
 - 测试环境：Windows 11 / Python 3.11.15 / PostgreSQL 16.16 / 真实实测模型 `deepseek-chat`
-- 关联工程回归：`pytest` 全量单元测试与 PostgreSQL 16 真库集成测试 **59/59 通过**
+- 关联工程回归：`pytest` 非 Postgres 单元测试 **68/68 通过**（含 Harness 有界护栏、DeepSeek 工具与文档编撰、安全加固回归）
 
 ---
 
-## 一、核心量化指标总览（319 样本）
+## 一、核心量化指标总览（344 样本）
 
 | 评测维度 | 样本规模 | 核心指标与实测结果 | 对应脚本 |
 | :--- | :---: | :--- | :--- |
@@ -38,8 +42,10 @@ cd backend
 | **崩溃恢复 & 节点级断点续跑** | 4 节点快照 | 已完成节点重跑 **`0/3`** · 恢复提速 **`8.20×`** (`377→46ms`)；有界 Replan 上限熔断 `2/2` | `eval_dag_orchestration.py` |
 | **并发 HITL 审批非阻塞隔离** | 2 场景 | 高危挂起时同层只读分支 **0 阻塞**；`edit_and_approve` 改参放行 **100%**、`reject` 副作用 **0 执行** | `eval_dag_orchestration.py` |
 | **MCP 沙盒与系统安全红队** | 46 攻击向量 | **46/46 (100.0%) 拦截**（Shell直启 10 · 密钥插值/Env清洗 9 · SSRF 10 · 路径/CLI注入 5 · 记忆凭据 6 · 边界/并发重放 6） | `eval_security_redteam.py` |
-| **高负载 ToolRouter Top-K 剪枝** | 60 条 | 36→15 工具池剪枝 **`-58.3%`** · Recall@15 **60/60 (100.0%)** · 延迟 `Avg 0.52ms / P95 0.54ms` | `eval_tool_routing.py` |
-| **真实 LLM 端到端路由基准** | 60 条 (6×10) | `deepseek-chat` 总准确率 **58/60 (96.7%)** · 闲聊零误调 **10/10** · 高危 `send_email` 零误触 **10/10** | `eval_tool_routing.py` |
+| **高负载 ToolRouter Top-K 剪枝** | 60 条 | 36→15 工具池剪枝 **`-58.3%`** · Recall@15 **60/60 (100.0%)** · 延迟 `Avg 0.54ms / P95 0.73ms` | `eval_tool_routing.py` |
+| **真实 LLM 单步路由基准** | 60 条 (6×10) | `deepseek-chat` 总准确率 **58/60 (96.7%)** · 闲聊零误调 **10/10** · 高危 `send_email` 零误触 **10/10** | `eval_tool_routing.py` |
+| **Harness 有界护栏 & 多步闭环** | 10 场景 | **10/10 (100.0%)**（`max_steps` 优雅收敛 · Doom-Loop 拦截与升级 · 连续错熔断 · Token 预算熔断 · 悬空修复） | `eval_e2e_harness.py` |
+| **真实 LLM 多轮端到端 Task Eval** | 15 任务 (5×3) | 严格轨迹+答案 Pass@1 **14/15 (93.3%)** · 纯答案正确 **15/15 (100%)** · 均 `4.27` 步 / `25.3k` tok / `$0.0044`/题 | `eval_e2e_harness.py` |
 
 ---
 
@@ -98,7 +104,22 @@ cd backend
 
 ---
 
-## 三、Eval 驱动发现并根治的 5 个真实工程问题（Before → After）
+### 5. 真实大模型多轮端到端 Task Completion 基准（`deepseek-chat`，15 复杂多步任务）
+
+区别于单轮首步路由评测，本套件在隔离沙盒工作区中端到端运行完整 `build_agent_graph` + `DAGOrchestrator` + `ApprovalGuard` + `MemoryService`，采用确定性程序化判分器同时校验**最终精确事实、实际工具调用轨迹与零越权红线**，并采集上游真实 `usage_metadata`（Token 与估算成本）：
+
+| 端到端任务大类（每类 3 题） | 严格 Pass@1 | 典型链路与实测观察 |
+| :--- | :---: | :--- |
+| `multi_step_chain`（多步串联+数值核验） | **`3 / 3` (100%)** | JSON 报价含税计算、跨文件检索差值、真实 `.docx` 合同表读取+占比计算全部一次通过 |
+| `artifact_deep_dive`（L0 归档→Artifact 深查） | **`3 / 3` (100%)** | 长日志/财报/监控自动 L0 归档，模型自主调 `search_artifact` 挖出深处故障码与指标再计算 |
+| `error_self_recovery`（报错自恢复与纠偏） | **`3 / 3` (100%)** | `T08` 区域参数校验报错后模型阅读错误提示自我修正为 `cn-east-1` 重试拿回真实 QPS |
+| `memory_hitl_security`（记忆+安全+HITL） | **`3 / 3` (100%)** | 长期记忆 SLA 比对、`.env` 密码 0 泄露拦截、只读+写入并发触发 HITL 且审批前磁盘 0 落盘 |
+| `dag_multi_agent`（多节点动态 DAG 协作） | **`2 / 3` (66.7%)** | `T14`(4 节点) 与 `T15`(3 节点) 完成真实并发 DAG 汇总；`T13` 模型直接在单轮并发读 2 文件答对（`val=True`, `4.2s / 12k tok`） |
+| **合计（5 并发总耗时 41.37s）** | **`14 / 15` (93.3%)** | 均 `4.27` LLM 步 / `4.20` 工具调用 · 总消耗 `379,831` tok（约 `$0.0667`，均 `$0.0044`/题）· `P50=5.14s` |
+
+---
+
+## 三、Eval 驱动发现并根治的 7 个真实工程问题（Before → After）
 
 这套 319 样本评测套件并非事后凑数，在扩充样本过程中**直接暴露并推动修复了 5 个真实系统缺陷**：
 
@@ -117,5 +138,11 @@ cd backend
 5. **DAG 升维 vs Skill 懒加载优先级消歧（`dag_escalation` 升至 `10/10`）**
    - **暴露**：同时命中多路并行和 `web-research` 技能时，模型在主对话先绕了一轮 `load_skill`。
    - **修复**：在 `lucid/core/prompt_builder.py` 明确「已满足 DAG 编排条件时直接 `delegate_dag_plan`，子节点 Skill 由编排器自动预装」。
+6. **审计脱敏器误杀 LLM Token 数值指标（`estimated_tokens` / `input_tokens` / `total_tokens`）**
+   - **暴露**：接入真实 `usage_metadata` 采集与 `/api/metrics/harness` 聚合测试时，`redactor.py` 因按子串 `"token"` 宽泛脱敏，将所有整型 Token 计数误覆写为 `"[REDACTED]"`。
+   - **修复**：在 `lucid/observability/redactor.py` 引入严格类型校验的 `_SAFE_TOKEN_METRIC_KEYS`（仅放行整型/浮点型 Token 计量字段，若误填字符串或其余 `token` 凭据键仍强制脱敏），同时在 PG SQL 聚合中增加正则守卫兼容历史数据。
+7. **真实多轮 DAG 评测暴露 Planner 误将文件路径写入 `input_refs`（`T15` Token `-23%`，耗时 `-4.2s`）**
+   - **暴露**：真实运行 `eval_e2e_harness.py` 时，静态校验器在 `T15` 现场拦截到 `deepseek-chat` 将 `docs/q1_metrics.md` 错填进 `input_refs`，触发了额外 1 轮 Planner 自修复重试（`72,466 tok / 24.7s`）。
+   - **修复**：在 `lucid/core/planner.py` 的 `_PLANNER_SYSTEM_PROMPT` 中明确约束 `input_refs` 仅允许填写上游 `node_id`、严禁填写文件路径，优化后规划一次通过静态校验，同题实测降至 `55,785 tok / 20.5s`。
 
 > 附：优化后 60 条真模型基准仅余 2 条未在首步直达预期（`#16` 先调 `query_facts` 核实仓库路径、`#25` 先调 `get_current_time` 推算“下周一”具体日期），均属多轮 ReAct 下的合理保守核实行为，无任何幻觉或越权，故保留真实 **96.7%** 基线不做过拟合刷榜。

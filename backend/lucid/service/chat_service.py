@@ -24,12 +24,14 @@ from lucid.core import (
     DAGOrchestrator,
     DAGRunStore,
     PromptBuilder,
+    extract_llm_usage,
     list_workspace_directory,
     normalize_workspace_dir,
     preview_workspace_file,
 )
 from lucid.core.state import (
     estimate_messages_tokens,
+    estimate_text_tokens,
     fold_old_tool_messages,
     sanitize_dangling_tool_calls,
     split_into_turns,
@@ -341,7 +343,8 @@ class ChatService:
             "dag_run_ids": dag_run_ids,
             "workspace_path": session.workspace_path,
         }
-        config = {"configurable": configurable}
+        max_steps = self._settings.agent_max_steps if self._settings else 16
+        config = {"configurable": configurable, "recursion_limit": max(40, max_steps * 2 + 8)}
 
         before_ids = await self._snapshot_message_ids(session_id)
         final_state = await self._graph.ainvoke(
@@ -431,9 +434,10 @@ class ChatService:
             "turn_context": turn_context,
             "dag_run_ids": dag_run_ids,
         }
+        max_steps = self._settings.agent_max_steps if self._settings else 16
         final_state = await self._graph.ainvoke(
             {"messages": [HumanMessage(content=f"[定时任务：{task_name}]\n{prompt}")]},
-            config={"configurable": configurable},
+            config={"configurable": configurable, "recursion_limit": max(40, max_steps * 2 + 8)},
         )
         reply = self._extract_last_ai_reply(final_state.get("messages", []))
         if self._message_store is not None:
@@ -516,7 +520,8 @@ class ChatService:
             "dag_run_ids": dag_run_ids,
             "workspace_path": session.workspace_path,
         }
-        config = {"configurable": configurable}
+        max_steps = self._settings.agent_max_steps if self._settings else 16
+        config = {"configurable": configurable, "recursion_limit": max(40, max_steps * 2 + 8)}
 
         before_ids = await self._snapshot_message_ids(session_id)
         streamed_chunks: list[str] = []
@@ -638,11 +643,36 @@ class ChatService:
             candidate = _extract_text(resp.content).strip() if isinstance(resp, AIMessage) else _extract_text(resp).strip()
             if candidate:
                 reply = candidate
+            agg_model = self._settings.llm_model if self._settings else "unknown"
+            agg_usage = extract_llm_usage(
+                resp,
+                model_name=agg_model,
+                duration_ms=dur_ms,
+                fallback_input_tokens=estimate_messages_tokens(agg_msgs),
+                fallback_output_tokens=estimate_text_tokens(reply),
+            )
             await recorder.emit(
                 event_type=EventType.AI_MESSAGE,
                 summary=f"生成断点续跑汇总回复（{len(reply)} 字）",
                 duration_ms=dur_ms,
-                payload={"content": reply, "dag_run_id": record.dag_run_id},
+                payload={
+                    "content": reply,
+                    "dag_run_id": record.dag_run_id,
+                    "usage": agg_usage.to_payload(),
+                    "run_usage": {
+                        "llm_calls": 1,
+                        "input_tokens": agg_usage.input_tokens,
+                        "output_tokens": agg_usage.output_tokens,
+                        "total_tokens": agg_usage.total_tokens,
+                        "cached_tokens": agg_usage.cached_tokens,
+                        "has_real_usage": not agg_usage.is_estimated,
+                        **(
+                            {"estimated_cost_usd": agg_usage.estimated_cost_usd}
+                            if agg_usage.estimated_cost_usd is not None
+                            else {}
+                        ),
+                    },
+                },
             )
 
         if reply:
@@ -776,11 +806,35 @@ class ChatService:
             candidate = _extract_text(resp.content).strip() if isinstance(resp, AIMessage) else _extract_text(resp).strip()
             if candidate:
                 reply = candidate
+            agg_usage = extract_llm_usage(
+                resp,
+                model_name=model_name,
+                duration_ms=dur_ms,
+                fallback_input_tokens=estimate_messages_tokens(agg_msgs),
+                fallback_output_tokens=estimate_text_tokens(reply),
+            )
             await recorder.emit(
                 event_type=EventType.AI_MESSAGE,
                 summary=f"生成 DAG 汇总回复（{len(reply)} 字）",
                 duration_ms=dur_ms,
-                payload={"content": reply, "dag_run_id": record.dag_run_id},
+                payload={
+                    "content": reply,
+                    "dag_run_id": record.dag_run_id,
+                    "usage": agg_usage.to_payload(),
+                    "run_usage": {
+                        "llm_calls": 1,
+                        "input_tokens": agg_usage.input_tokens,
+                        "output_tokens": agg_usage.output_tokens,
+                        "total_tokens": agg_usage.total_tokens,
+                        "cached_tokens": agg_usage.cached_tokens,
+                        "has_real_usage": not agg_usage.is_estimated,
+                        **(
+                            {"estimated_cost_usd": agg_usage.estimated_cost_usd}
+                            if agg_usage.estimated_cost_usd is not None
+                            else {}
+                        ),
+                    },
+                },
             )
 
         new_dtos = [

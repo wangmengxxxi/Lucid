@@ -22,10 +22,12 @@ from lucid.mcp import ToolDescriptor
 from lucid.observability import RunEventRecorder
 from lucid.schemas import EventType, RiskLevel, StructuredSummary
 
+from .harness_guard import AgentLoopGuard, RunUsageTracker, extract_llm_usage
 from .prompt_builder import PromptBuilder
 from .state import (
     AgentState,
     estimate_messages_tokens,
+    estimate_text_tokens,
     fold_old_tool_messages,
     sanitize_dangling_tool_calls,
     split_into_turns,
@@ -121,12 +123,41 @@ def build_agent_graph(
     tool_fold_after_turns: int = 2,
     tool_fold_min_chars: int = 500,
     max_parallel_tools: int = 5,
+    max_steps: int = 16,
+    max_repeat_tool_calls: int = 3,
+    max_consecutive_tool_errors: int = 4,
+    max_run_tokens: int = 120_000,
 ):
     """组装 Lucid 主管家 LangGraph 状态图（START → agent → [tools(并发) → agent]* → END）。"""
     static_tools = _normalize_descriptors(tools or [])
     router = tool_router or ToolRouter(max_tools=20)
     tool_semaphore = asyncio.Semaphore(max(1, max_parallel_tools))
     active_consolidator = consolidator or (getattr(memory_service, "consolidator", None) if memory_service else None)
+    # 当调用方未显式传入 turn_context 时，按 (thread_id, run_id) 提供回合级瞬态存储承载护栏与用量统计
+    ephemeral_turns: dict[str, dict[str, Any]] = {}
+
+    def _resolve_turn_context(configurable: dict[str, Any], *, reset: bool = False) -> dict[str, Any]:
+        provided = configurable.get("turn_context")
+        if isinstance(provided, dict):
+            return provided
+        key = f"{configurable.get('thread_id') or 'global'}::{configurable.get('run_id') or 'default'}"
+        if reset or key not in ephemeral_turns:
+            if len(ephemeral_turns) >= 256:
+                ephemeral_turns.pop(next(iter(ephemeral_turns)))
+            ephemeral_turns[key] = {}
+        return ephemeral_turns[key]
+
+    def _ensure_harness_state(ctx: dict[str, Any], *, reset: bool = False) -> tuple[AgentLoopGuard, RunUsageTracker]:
+        if reset or not isinstance(ctx.get("_loop_guard"), AgentLoopGuard):
+            ctx["_loop_guard"] = AgentLoopGuard(
+                max_steps=max_steps,
+                max_repeat_tool_calls=max_repeat_tool_calls,
+                max_consecutive_tool_errors=max_consecutive_tool_errors,
+                max_run_tokens=max_run_tokens,
+            )
+        if reset or not isinstance(ctx.get("_usage_tracker"), RunUsageTracker):
+            ctx["_usage_tracker"] = RunUsageTracker()
+        return ctx["_loop_guard"], ctx["_usage_tracker"]
 
     def _current_descriptors() -> list[ToolDescriptor]:
         items = _normalize_descriptors(tools_provider()) if tools_provider is not None else list(static_tools)
@@ -155,9 +186,10 @@ def build_agent_graph(
 
         # ---------- 1. 通道 A：前置轻量自动记忆召回（仅在每轮 ReAct 第 1 步执行，工具循环不重复查） ----------
         is_first_step = bool(raw_messages) and isinstance(raw_messages[-1], HumanMessage)
-        turn_context: Optional[dict[str, Any]] = configurable.get("turn_context")
+        turn_context = _resolve_turn_context(configurable, reset=is_first_step)
+        loop_guard, usage_tracker = _ensure_harness_state(turn_context, reset=is_first_step)
         recalled_prompt_block: str = str(
-            (turn_context or {}).get("memory_block") or configurable.get("_turn_memory_block") or ""
+            turn_context.get("memory_block") or configurable.get("_turn_memory_block") or ""
         )
         if is_first_step and memory_service is not None:
             latest_q = _latest_human_text(raw_messages)
@@ -265,7 +297,21 @@ def build_agent_graph(
                         },
                     )
 
-        # ---------- 3. 工具路由与 Prompt Cache 友好组装 ----------
+        # ---------- 3. Harness 有界步数/预算判定 + 工具路由与 Prompt Cache 友好组装 ----------
+        finalize_trigger = loop_guard.next_agent_step(usage_tracker)
+        if finalize_trigger is not None and recorder is not None:
+            await recorder.emit(
+                event_type=EventType.SYSTEM_ACTION,
+                summary=f"触发 Harness 有界护栏（{finalize_trigger.guard_type}），进入无工具收敛总结",
+                payload={
+                    "action": "harness_guard_triggered",
+                    "guard": finalize_trigger.guard_type,
+                    "reason": finalize_trigger.reason,
+                    "force_finalize": True,
+                    **finalize_trigger.details,
+                },
+            )
+
         execution_mode = str(configurable.get("execution_mode") or "auto").lower()
         all_descriptors = _current_descriptors()
         if execution_mode == "direct":
@@ -281,7 +327,7 @@ def build_agent_graph(
         route_ms = int((time.perf_counter() - route_started) * 1000)
 
         has_mcp_tools = any(d.source == "mcp" for d in all_descriptors)
-        if recorder is not None and (has_mcp_tools or decision.strategy == "top_k_routed"):
+        if finalize_trigger is None and recorder is not None and (has_mcp_tools or decision.strategy == "top_k_routed"):
             await recorder.emit(
                 event_type=EventType.TOOL_ROUTED,
                 summary=(
@@ -307,7 +353,7 @@ def build_agent_graph(
             workspace_path=workspace_path,
         )
         # B7: 将用户在长任务运行中途追加的实时引导指令动态注入尾部（不破坏静态 Prompt Cache 前缀）
-        live_steer_notes = (turn_context or {}).get("steer_notes")
+        live_steer_notes = turn_context.get("steer_notes")
         if isinstance(live_steer_notes, list):
             cleaned_steers = [str(note).strip() for note in live_steer_notes if str(note).strip()]
             if cleaned_steers:
@@ -316,6 +362,8 @@ def build_agent_graph(
                     f"{sys_prompt}\n\n"
                     f"【用户在任务运行中途追加的补充/纠偏指令（务必优先遵守）】\n{steer_lines}"
                 )
+        if finalize_trigger is not None:
+            sys_prompt += AgentLoopGuard.build_finalize_instruction(finalize_trigger)
 
         # B1 防御兜底：清洗/补齐因上次取消或崩溃遗留的悬空 tool_calls，杜绝 OpenAI/DeepSeek 400 锁死会话
         safe_folded_view, _ = sanitize_dangling_tool_calls(
@@ -323,24 +371,29 @@ def build_agent_graph(
         )
         msgs_for_llm: list[BaseMessage] = [SystemMessage(content=sys_prompt)] + safe_folded_view
 
-        selected_tools = [d.tool for d in decision.selected]
+        selected_tools = [] if finalize_trigger is not None else [d.tool for d in decision.selected]
+        selected_tool_names = [] if finalize_trigger is not None else decision.selected_names
         llm = llm_resolver()
         bound_llm = llm.bind_tools(selected_tools) if selected_tools else llm
 
+        resolved_model_name = model_name() if callable(model_name) else model_name
+        est_input_tokens = estimate_messages_tokens(msgs_for_llm)
         if recorder is not None:
-            resolved_model_name = model_name() if callable(model_name) else model_name
             llm_payload: dict[str, Any] = {
                 "model": resolved_model_name,
+                "step": loop_guard.step_count,
                 "message_count": len(msgs_for_llm),
-                "estimated_tokens": estimate_messages_tokens(msgs_for_llm),
-                "available_tools": decision.selected_names,
+                "estimated_tokens": est_input_tokens,
+                "available_tools": selected_tool_names,
             }
+            if finalize_trigger is not None:
+                llm_payload["harness_finalize_guard"] = finalize_trigger.guard_type
             if folded_count > 0:
                 llm_payload["folded_tool_messages"] = folded_count
                 llm_payload["folded_saved_tokens"] = saved_tokens
             await recorder.emit(
                 event_type=EventType.LLM_INPUT,
-                summary=f"调用模型 {resolved_model_name}（上下文 {len(msgs_for_llm)} 条，约 {llm_payload['estimated_tokens']} tokens）",
+                summary=f"调用模型 {resolved_model_name}（上下文 {len(msgs_for_llm)} 条，约 {est_input_tokens} tokens）",
                 payload=llm_payload,
             )
 
@@ -351,13 +404,45 @@ def build_agent_graph(
         if not isinstance(response, AIMessage):
             response = AIMessage(content=_extract_text(response))
 
+        # 采集真实 LLM Token 用量与成本（流式/非流式均兼容，无上游 usage 时自动回退字符估算）
+        reply_text = _extract_text(response.content)
+        step_usage = extract_llm_usage(
+            response,
+            model_name=resolved_model_name,
+            duration_ms=duration_ms,
+            fallback_input_tokens=est_input_tokens,
+            fallback_output_tokens=estimate_text_tokens(reply_text),
+        )
+        usage_tracker.record(step_usage)
+        turn_context["run_usage"] = usage_tracker.to_payload()
+
+        # 若已触发强制收敛但模型仍强行输出 tool_calls（某些不遵守指令的开源模型/替身），硬清空 tool_calls 保证终止
+        if finalize_trigger is not None and getattr(response, "tool_calls", None):
+            fallback_text = reply_text.strip() or (
+                f"任务触发有界保护（{finalize_trigger.guard_type}）并已安全停止进一步调用工具：{finalize_trigger.reason}"
+            )
+            response = AIMessage(content=fallback_text)
+            reply_text = fallback_text
+
         if recorder is not None and not getattr(response, "tool_calls", None):
-            reply_text = _extract_text(response.content)
+            run_usage_payload = usage_tracker.to_payload()
+            tok_hint = (
+                f" · {run_usage_payload['total_tokens']} tok"
+                if run_usage_payload.get("has_real_usage")
+                else ""
+            )
+            ai_payload: dict[str, Any] = {
+                "content": reply_text,
+                "usage": step_usage.to_payload(),
+                "run_usage": run_usage_payload,
+            }
+            if finalize_trigger is not None:
+                ai_payload["harness_guard"] = finalize_trigger.guard_type
             await recorder.emit(
                 event_type=EventType.AI_MESSAGE,
-                summary=f"生成回复（{len(reply_text)} 字）",
+                summary=f"生成回复（{len(reply_text)} 字{tok_hint}）",
                 duration_ms=duration_ms,
-                payload={"content": reply_text},
+                payload=ai_payload,
             )
 
         if "messages" not in state_updates:
@@ -370,7 +455,8 @@ def build_agent_graph(
         recorder: Optional[RunEventRecorder] = configurable.get("recorder")
         session_id: str = str(configurable.get("display_session_id") or configurable.get("thread_id") or "global")
         run_id: Optional[str] = configurable.get("run_id")
-        turn_context: Optional[dict[str, Any]] = configurable.get("turn_context")
+        turn_context = _resolve_turn_context(configurable, reset=False)
+        loop_guard, _ = _ensure_harness_state(turn_context, reset=False)
         memory_scope: Optional[str] = configurable.get("memory_scope")
 
         last_msg = state["messages"][-1]
@@ -385,6 +471,28 @@ def build_agent_graph(
             source = desc.source if desc is not None else "unknown"
             server_name = desc.server_name if desc is not None else None
             risk_level = desc.risk_level.value if desc is not None else RiskLevel.READ_ONLY.value
+
+            # Harness 死循环（Doom-Loop）拦截：阻止同工具同入参反复空转消耗外部配额或刷爆审批单
+            doom_trigger = loop_guard.check_tool_call(tool_name, tool_args)
+            if doom_trigger is not None:
+                if recorder is not None:
+                    await recorder.emit(
+                        event_type=EventType.SYSTEM_ACTION,
+                        summary=f"死循环熔断拦截重复调用 `{tool_name}`（第 {doom_trigger.details.get('repeat_count', 0)} 次）",
+                        payload={
+                            "action": "harness_guard_triggered",
+                            "guard": doom_trigger.guard_type,
+                            "reason": doom_trigger.reason,
+                            "args": tool_args,
+                            **doom_trigger.details,
+                        },
+                    )
+                return ToolMessage(
+                    content=AgentLoopGuard.build_doom_loop_tool_message(doom_trigger),
+                    name=tool_name,
+                    tool_call_id=tool_call_id,
+                    additional_kwargs={"harness_guard": doom_trigger.guard_type},
+                )
 
             # Phase 4B: HITL 风险分级审批门控拦截（副作用工具暂停并落库 lucid_approvals，同轮只读工具不受影响）
             if desc is not None and approval_guard is not None:
@@ -485,6 +593,20 @@ def build_agent_graph(
                     ),
                     duration_ms=duration_ms,
                     payload=result_payload,
+                )
+
+            # 统计连续工具失败次数，防止面对故障服务无限盲目重试
+            err_trigger = loop_guard.observe_tool_outcome(tool_name, status=status)
+            if err_trigger is not None and recorder is not None:
+                await recorder.emit(
+                    event_type=EventType.SYSTEM_ACTION,
+                    summary=f"连续工具失败熔断（连续失败 {err_trigger.details.get('consecutive_errors', 0)} 次）",
+                    payload={
+                        "action": "harness_guard_triggered",
+                        "guard": err_trigger.guard_type,
+                        "reason": err_trigger.reason,
+                        **err_trigger.details,
+                    },
                 )
 
             extra_kwargs = {"artifact_id": artifact_id} if artifact_id else {}

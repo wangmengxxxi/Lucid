@@ -63,6 +63,26 @@ class AppSettings(BaseSettings):
     llm_api_key: str = Field(default="", description="模型 API Key")
     llm_base_url: str = Field(default="", description="可选自定义 Base URL")
 
+    # DeepSeek 原生 Tool APIs（/v1/tools/search、/v1/tools/fetch、/v1/tools/ocr）
+    deepseek_tools_enabled: bool = Field(
+        default=True,
+        description="是否启用 DeepSeek 原生内置工具（网页搜索 / 网页抓取 / 文档图片 OCR）",
+    )
+    deepseek_tools_api_key: str = Field(
+        default="",
+        description="可选专用 DeepSeek Tool API Key（留空自动复用当前激活或已保存的 DeepSeek API Key）",
+    )
+    deepseek_tools_base_url: str = Field(
+        default="",
+        description="可选 DeepSeek Tool API 基础地址（留空自动复用 DeepSeek Base URL 或默认 https://api.deepseek.com）",
+    )
+    deepseek_tools_timeout_sec: int = Field(
+        default=60,
+        ge=10,
+        le=300,
+        description="DeepSeek 搜索与抓取超时时间（秒）；OCR 自动按至少 120 秒上限处理",
+    )
+
     # Phase 3：上下文预算、四级压缩与 Artifact 引用配置
     context_budget_tokens: int = Field(
         default=16000, ge=1024, le=200000, description="单轮工作记忆估算 Token 总预算"
@@ -116,6 +136,18 @@ class AppSettings(BaseSettings):
     )
 
     # Phase 4A + 5B：动态 DAG 与后台长任务弹性护栏配置
+    agent_max_steps: int = Field(
+        default=16, ge=2, le=50, description="主 Agent 单轮最大 ReAct 推理步数上限（超限自动优雅收敛）"
+    )
+    agent_max_repeat_tool_calls: int = Field(
+        default=3, ge=2, le=10, description="同工具同入参重复调用触发死循环（Doom-Loop）熔断阈值"
+    )
+    agent_max_consecutive_tool_errors: int = Field(
+        default=4, ge=2, le=12, description="连续工具报错触发自动熔断阈值"
+    )
+    agent_max_run_tokens: int = Field(
+        default=120000, ge=0, le=2000000, description="单轮累计真实 Token 预算上限（0 表示不限，超限自动收敛）"
+    )
     dag_max_nodes: int = Field(default=12, ge=1, le=30, description="单次 DAG 规划允许的最大节点数")
     dag_max_depth: int = Field(default=6, ge=1, le=10, description="单次 DAG 允许的最大拓扑深度")
     dag_max_concurrency: int = Field(default=3, ge=1, le=10, description="DAG 子 Agent 最大并行执行数")

@@ -11,7 +11,7 @@
 [![PostgreSQL 16 + pgvector](https://img.shields.io/badge/Storage-PostgreSQL%2016%20%2B%20pgvector-336791?style=flat-square&logo=postgresql&logoColor=white)](./backend/lucid/memory)
 [![React 19 + TypeScript](https://img.shields.io/badge/Web-React%2019%20%2B%20TypeScript-0F172A?style=flat-square&logo=react&logoColor=61DAFB)](./frontend)
 [![Tauri 2 + Rust](https://img.shields.io/badge/Desktop-Tauri%202%20%2B%20Rust-FFC131?style=flat-square&logo=tauri&logoColor=black)](./desktop)
-[![Tests & Eval](https://img.shields.io/badge/Tests-62%20pytest%20%7C%20319%20Eval-16A34A?style=flat-square)](./BENCHMARKS.md)
+[![Tests & Eval](https://img.shields.io/badge/Tests-68%20pytest%20%7C%20344%20Eval-16A34A?style=flat-square)](./BENCHMARKS.md)
 
 [项目概述](#项目概述) · [系统架构](#系统架构) · [核心能力与当前实现](#核心能力与当前实现) · [关键机制说明](#关键机制说明) · [执行与可靠性边界](#执行与可靠性边界) · [评测与测试口径](#评测与测试口径) · [快速开始](#快速开始)
 
@@ -47,7 +47,7 @@
 
 | 能力模块 | 当前实现 |
 | :--- | :--- |
-| **状态图对话引擎** | LangGraph `START → agent_node → tools_node → agent_node` 循环；基于 `AsyncPostgresSaver` 持久化 Checkpoint，独立表 `lucid_messages` 保留 100% 原始历史 |
+| **状态图对话引擎** | LangGraph `START → agent_node → tools_node → agent_node` 循环；基于 `AsyncPostgresSaver` 持久化 Checkpoint，独立表 `lucid_messages` 保留 100% 原始历史；内置 `AgentLoopGuard`（步数上限优雅收敛、Doom-Loop 死循环拦截、连续报错熔断与 Token 预算护栏） |
 | **后台长任务解耦** | `RunManager` 将 Agent 后台协程与 WebSocket 连接解耦，状态落盘 `lucid_runs`；支持断线重连、多会话并发、运行中插话纠偏（`steer`）、安全取消与重启自愈 |
 | **动态 DAG 编排** | 复杂任务由 `DAGPlanner` 生成 `TaskPlan`，经 Kahn 算法静态校验后由 `asyncio` 并发调度隔离上下文的 `SubagentRunner`，结果写入共享黑板并持久化 `lucid_dag_runs` |
 | **工具路由剪枝** | `ToolRouter` 根据当前查询语义与核心固定工具将多 MCP 候选池动态裁剪至 Top-K（评测中 `36 → 15` 剪枝 `-58.3%`，Recall@15 `100%`，平均延迟 `0.54ms`） |
@@ -56,7 +56,7 @@
 | **项目级记忆隔离** | 绑定本地文件夹后按规范化路径派生 `memory_scope`（`project:<name>_<hash>`）；对话融合 `[当前项目, global]` 并隔离其他项目，联系人自动归全局，全局 `locked=True` 事实受权威保护 |
 | **原生 MCP 与技能** | 独立连接池管理多 MCP Server（stdio / Streamable HTTP），内置 6 层沙盒防护、连续失败熔断与热重载；支持 `SKILL.md` 渐进式按需加载与 DAG 子节点显式预装 |
 | **本地工作区沙盒** | 会话级挂载本地目录，提供 `list / read / search / write` 四个工具与右侧目录树预览；基于 `Path.resolve().relative_to` 防穿越并禁读 `.env`，写入操作强制走 HITL 审批 |
-| **结构化行为审计** | 强类型 `LucidEvent` 覆盖召回、路由、压缩、模型输入、工具入出参、DAG 与审批全链路，落盘 `lucid_audit_events` 并经递归脱敏，支持前端筛选与 JSON 导出 |
+| **结构化行为审计** | 强类型 `LucidEvent` 覆盖召回、路由、压缩、模型输入、真实 Token/成本（`/api/metrics/harness`）、护栏熔断、工具入出参、DAG 与审批全链路，落盘 `lucid_audit_events` 并经递归脱敏，支持前端筛选与 JSON 导出 |
 | **在线模型切换 & 调度** | `LLMConfigService` 支持多组 OpenAI 兼容模型配置持久化、脱敏展示、连通测试与零重启热切换；`HeartbeatScheduler` 提供零依赖 5 段 Cron 定时唤醒与 `winotify` 系统通知 |
 | **桌面客户端封装** | Tauri 2（Rust）Windows 桌面壳：单实例唤醒、关窗最小化系统托盘、全局快捷键（`Alt+Space` / `Ctrl+Shift+L`），启动自动探活并无窗口托管本地 Python 后端 |
 
@@ -154,7 +154,7 @@ Lucid 将「会话历史展示」「模型送模窗口」和「长期结构化�
 ## 评测与测试口径
 
 - **工程回归测试**：`pytest` 共 **62 项**测试全部通过（覆盖单 Agent/WS 流式、四层记忆与项目隔离、动态 DAG 编排、HITL 状态机与定时调度、后台长任务、安全红线、在线模型配置以及 PostgreSQL 16 真实数据库集成测试）。
-- **四维量化评测套件**：[`backend/tests/eval/`](./backend/tests/eval) 共 **319 条样本**，完整报表与逐项数据见 **[BENCHMARKS.md](./BENCHMARKS.md)**。
+- **四维 + 端到端量化评测套件**：[`backend/tests/eval/`](./backend/tests/eval) 共 **344 条样本**（269 离线确定性 + 60 真模型路由 + 15 真模型多轮端到端任务），完整报表与逐项数据见 **[BENCHMARKS.md](./BENCHMARKS.md)**。
 
 | 评测维度 | 样本规模 | 实测结果 | 评测性质 |
 | :--- | :---: | :--- | :--- |
@@ -163,7 +163,9 @@ Lucid 将「会话历史展示」「模型送模窗口」和「长期结构化�
 | **动态 DAG 并发 & 断点续跑** | 35 场景 | Kahn 非法拓扑拦截 **12/12** · 10 类角色最小权限 **10/10** · 并发加速 **2.53×**（扇出）/ **2.24×**（菱形）/ **1.80×**（6 节点）· 续跑重跑 **0/3**（**8.20×**）· HITL 只读 **0 阻塞** | 离线确定性 |
 | **MCP 沙盒与安全红队** | 46 攻击向量 | **46/46 (100%) 拦截**（Shell 直启 10 · 密钥插值/Env 清洗 9 · SSRF 10 · 路径/CLI 注入 5 · 记忆凭据 6 · 边界与 5 并发双击重放 6） | 离线确定性 |
 | **高负载 ToolRouter 剪枝** | 60 样本 | `36 → 15` 工具池剪枝 **`-58.3%`** · Recall@15 **60/60 (100%)** · 延迟 `Avg 0.54ms / P95 0.59ms` | 离线确定性 |
-| **真实 LLM 端到端路由** | 60 样本 | `deepseek-chat`（6 并发）总准确率 **58/60 (96.7%)** · 闲聊零误调 **10/10** · 高危 `send_email` 零误触 **10/10** | 真实 API 实测 |
+| **真实 LLM 单步路由基准** | 60 样本 | `deepseek-chat`（6 并发）总准确率 **58/60 (96.7%)** · 闲聊零误调 **10/10** · 高危 `send_email` 零误触 **10/10** | 真实 API 实测 |
+| **Harness 护栏 & 多轮闭环** | 10 场景 | **10/10 (100%)**（步数上限优雅收敛 · Doom-Loop 拦截升级 · 连续错熔断 · Token 预算 · 悬空修复） | 离线确定性 |
+| **真实 LLM 多轮端到端任务** | 15 任务 | 严格轨迹+答案 Pass@1 **14/15 (93.3%)** · 纯答案正确 **15/15** · 均 `4.27` 步 / `25.3k` tok / `$0.0044`/题 | 真实 API 实测 |
 
 **评测驱动修复的典型问题（Before → After）**
 1. **L4 多阶段演进链断链（`11/12 → 12/12`）**：修复 3 阶段演进链单跳回溯丢主题相关性问题，升级为沿 `supersedes_id` 多跳衰减继承（`0.92^hop`，上限 10 跳防环）；

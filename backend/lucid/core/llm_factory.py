@@ -205,6 +205,8 @@ def build_openai_compatible_chat_model(
         "api_key": clean_key,
         "streaming": streaming,
     }
+    if streaming:
+        kwargs["stream_usage"] = True
     if resolved_base_url:
         kwargs["base_url"] = resolved_base_url
     if temperature is not None:

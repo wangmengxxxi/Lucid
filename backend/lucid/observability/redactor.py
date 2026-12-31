@@ -14,6 +14,21 @@ _SENSITIVE_KEYWORDS = (
     "credential",
 )
 
+# 明确的 LLM Token 计量数值键白名单（仅当值为数字或 None 时放行，避免把 Token 计数误脱敏成 [REDACTED]）
+_SAFE_TOKEN_METRIC_KEYS = frozenset(
+    {
+        "estimated_tokens",
+        "folded_saved_tokens",
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+        "cached_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "max_run_tokens",
+    }
+)
+
 DEFAULT_MAX_STR_LEN = 4000
 
 # 文本级敏感凭据检测正则（阻断密钥/私钥/数据库连接密码泄漏至长期记忆或审计日志）
@@ -56,7 +71,11 @@ def redact_value(value: Any, max_str_len: int = DEFAULT_MAX_STR_LEN) -> Any:
         sanitized: dict[str, Any] = {}
         for key, item in value.items():
             key_lower = str(key).lower()
-            if any(word in key_lower for word in _SENSITIVE_KEYWORDS):
+            is_safe_metric = (
+                key_lower in _SAFE_TOKEN_METRIC_KEYS
+                and (item is None or (isinstance(item, (int, float)) and not isinstance(item, bool)))
+            )
+            if not is_safe_metric and any(word in key_lower for word in _SENSITIVE_KEYWORDS):
                 sanitized[str(key)] = "[REDACTED]"
             else:
                 sanitized[str(key)] = redact_value(item, max_str_len=max_str_len)

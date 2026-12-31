@@ -17,6 +17,9 @@ from lucid.observability import AuditEventStore, EventBus, RunEventRecorder
 from lucid.schemas import EventType, NodeStatus, PlanNode, RiskLevel, SubagentResult, SubagentTask
 from lucid.skills import SkillRegistry
 
+from .harness_guard import AgentLoopGuard, RunUsageTracker, extract_llm_usage
+from .state import estimate_messages_tokens, estimate_text_tokens
+
 logger = logging.getLogger("lucid.core.subagent")
 
 # 严格禁止子 Agent 写长期记忆、改全局定时任务或再次触发 DAG 编排（防写脏记忆与无限递归）
@@ -142,6 +145,9 @@ class SubagentRunner:
         default_timeout_sec: int = 90,
         artifact_offload_chars: int = 3000,
         max_parallel_tools: int = 4,
+        max_repeat_tool_calls: int = 3,
+        max_consecutive_tool_errors: int = 4,
+        max_node_tokens: int = 60_000,
     ) -> None:
         self._llm_resolver = llm_resolver
         self._tools_provider = tools_provider
@@ -155,6 +161,9 @@ class SubagentRunner:
         self._default_timeout = max(5, default_timeout_sec)
         self._artifact_offload_chars = artifact_offload_chars
         self._max_parallel_tools = max(1, max_parallel_tools)
+        self._max_repeat_tool_calls = max(2, max_repeat_tool_calls)
+        self._max_consecutive_tool_errors = max(2, max_consecutive_tool_errors)
+        self._max_node_tokens = max(0, max_node_tokens)
 
     async def run(self, task: SubagentTask, *, attempt: int = 1) -> SubagentResult:
         """在隔离上下文中执行单个 DAG 节点，受单节点超时与最大步数硬约束。"""
@@ -288,6 +297,13 @@ class SubagentRunner:
         tools_used: list[str] = []
         pending_approvals_in_node: list[Any] = []
         final_text = ""
+        loop_guard = AgentLoopGuard(
+            max_steps=self._max_steps,
+            max_repeat_tool_calls=self._max_repeat_tool_calls,
+            max_consecutive_tool_errors=self._max_consecutive_tool_errors,
+            max_run_tokens=self._max_node_tokens,
+        )
+        usage_tracker = RunUsageTracker()
 
         run_cfg: RunnableConfig = {
             "configurable": {
@@ -302,9 +318,34 @@ class SubagentRunner:
             }
         }
 
-        # 5. 有界 ReAct 循环
-        for step in range(self._max_steps):
+        # 5. 有界 ReAct 循环（支持步数上限、死循环熔断、连续错误熔断与真实 Token 采集）
+        for step in range(self._max_steps + 1):
+            finalize_trigger = loop_guard.next_agent_step(usage_tracker)
             resolved_model_name = self._model_name() if callable(self._model_name) else self._model_name
+            call_messages = messages
+            active_llm = bound_llm
+            if finalize_trigger is not None:
+                await recorder.emit(
+                    event_type=EventType.SYSTEM_ACTION,
+                    summary=f"子节点 `{node.node_id}` 触发 Harness 有界护栏（{finalize_trigger.guard_type}），进入收敛总结",
+                    payload={
+                        "action": "harness_guard_triggered",
+                        "node_id": node.node_id,
+                        "guard": finalize_trigger.guard_type,
+                        "reason": finalize_trigger.reason,
+                        "force_finalize": True,
+                        **finalize_trigger.details,
+                    },
+                )
+                active_llm = llm
+                call_messages = [
+                    SystemMessage(
+                        content=f"{messages[0].content}{AgentLoopGuard.build_finalize_instruction(finalize_trigger)}"
+                    ),
+                    *messages[1:],
+                ]
+
+            est_in = estimate_messages_tokens(call_messages)
             await recorder.emit(
                 event_type=EventType.LLM_INPUT,
                 summary=f"子节点 `{node.node_id}` 第 {step + 1} 步调用模型 {resolved_model_name}",
@@ -312,17 +353,33 @@ class SubagentRunner:
                     "model": resolved_model_name,
                     "node_id": node.node_id,
                     "step": step + 1,
-                    "available_tools": allowed_tool_names,
+                    "estimated_tokens": est_in,
+                    "available_tools": [] if finalize_trigger is not None else allowed_tool_names,
                 },
             )
-            resp = await bound_llm.ainvoke(messages, config=run_cfg)
+            t_llm = time.perf_counter()
+            resp = await active_llm.ainvoke(call_messages, config=run_cfg)
+            llm_ms = int((time.perf_counter() - t_llm) * 1000)
             if not isinstance(resp, AIMessage):
                 resp = AIMessage(content=_extract_text(resp))
+            resp_text = _extract_text(resp.content).strip()
+            step_usage = extract_llm_usage(
+                resp,
+                model_name=resolved_model_name,
+                duration_ms=llm_ms,
+                fallback_input_tokens=est_in,
+                fallback_output_tokens=estimate_text_tokens(resp_text),
+            )
+            usage_tracker.record(step_usage)
             messages.append(resp)
+
+            if finalize_trigger is not None:
+                final_text = resp_text or f"子节点 `{node.node_id}` 触发有界保护（{finalize_trigger.guard_type}）并已安全收尾。"
+                break
 
             tool_calls = getattr(resp, "tool_calls", None) or []
             if not tool_calls:
-                final_text = _extract_text(resp.content).strip()
+                final_text = resp_text
                 break
 
             async def _run_tool(tc: dict[str, Any]) -> ToolMessage:
@@ -331,6 +388,27 @@ class SubagentRunner:
                 tc_id = str(tc.get("id") or f"subcall_{t_name}")
                 desc = descriptor_map.get(t_name)
                 tools_used.append(t_name)
+
+                doom_trigger = loop_guard.check_tool_call(t_name, t_args)
+                if doom_trigger is not None:
+                    await recorder.emit(
+                        event_type=EventType.SYSTEM_ACTION,
+                        summary=f"子节点 `{node.node_id}` 死循环熔断拦截重复调用 `{t_name}`",
+                        payload={
+                            "action": "harness_guard_triggered",
+                            "node_id": node.node_id,
+                            "guard": doom_trigger.guard_type,
+                            "reason": doom_trigger.reason,
+                            "args": t_args,
+                            **doom_trigger.details,
+                        },
+                    )
+                    return ToolMessage(
+                        content=AgentLoopGuard.build_doom_loop_tool_message(doom_trigger),
+                        name=t_name,
+                        tool_call_id=tc_id,
+                        additional_kwargs={"harness_guard": doom_trigger.guard_type},
+                    )
 
                 # Phase 4B + F5: DAG 子节点命中副作用工具时走统一 HITL 门控；同一步若已有待审挂起则延后后续副作用，防止产生孤儿审批单
                 if desc is not None and self._approval_guard is not None:
@@ -433,6 +511,19 @@ class SubagentRunner:
                     duration_ms=ms,
                     payload=res_payload,
                 )
+                err_trigger = loop_guard.observe_tool_outcome(t_name, status=status)
+                if err_trigger is not None:
+                    await recorder.emit(
+                        event_type=EventType.SYSTEM_ACTION,
+                        summary=f"子节点 `{node.node_id}` 触发连续错误熔断",
+                        payload={
+                            "action": "harness_guard_triggered",
+                            "node_id": node.node_id,
+                            "guard": err_trigger.guard_type,
+                            "reason": err_trigger.reason,
+                            **err_trigger.details,
+                        },
+                    )
                 return ToolMessage(
                     content=msg_content,
                     name=t_name,
@@ -506,6 +597,18 @@ class SubagentRunner:
                 output_artifact_id = meta.artifact_id
 
         summary_line = " ".join(cleaned_output.split())[:320] if cleaned_output else "节点执行完成（无正文输出）"
+        await recorder.emit(
+            event_type=EventType.AI_MESSAGE,
+            summary=f"子节点 `{node.node_id}` 输出结论（{len(cleaned_output)} 字"
+            + (f" · {usage_tracker.total_tokens} tok" if usage_tracker.has_real_usage else "")
+            + "）",
+            duration_ms=usage_tracker.total_llm_duration_ms,
+            payload={
+                "node_id": node.node_id,
+                "content": summary_line,
+                "run_usage": usage_tracker.to_payload(),
+            },
+        )
         return SubagentResult(
             node_id=node.node_id,
             status=NodeStatus.SUCCEEDED,

@@ -34,7 +34,7 @@ _PLANNER_SYSTEM_PROMPT = """你是 Lucid 的动态任务规划器（Planner）�
       "depends_on": [],
       "skills": ["可选：仅填写可用 Skill 目录中的名称，最多 2 个"],
       "tool_scopes": ["可选：最小权限白名单，仅填写该节点必需的 MCP 服务名或工具名"],
-      "input_refs": [],
+      "input_refs": ["可选：仅填写需要读取其黑板产出的上游 node_id，严禁填写文件路径或文件名；无上游引用时留空 []"],
       "skip_if_upstream_flag": null,
       "on_failure": "retry | skip_degrade | fail_fast | replan",
       "max_retries": 1

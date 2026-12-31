@@ -85,7 +85,7 @@ from .memory import (
     ScoredFact,
     StructuredSummary,
 )
-from .metrics import ToolMetricItem, ToolMetricsReport
+from .metrics import HarnessMetricsReport, ToolMetricItem, ToolMetricsReport
 from .run import RunRecord, RunResumeRequest, RunStatus, RunSteerRequest, SteerNote
 from .skill import SkillDetail, SkillMeta, SkillUpdateRequest
 from .task import (
@@ -134,6 +134,7 @@ __all__ = [
     "FactUpdateRequest",
     "FactUpsertResult",
     "FailurePolicy",
+    "HarnessMetricsReport",
     "HealthData",
     "LLMActivateRequest",
     "LLMConfigResponse",

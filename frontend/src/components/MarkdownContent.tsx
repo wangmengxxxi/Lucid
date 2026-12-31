@@ -4,7 +4,8 @@ import React, { useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
-import { Check, Copy, FileCode2 } from "lucide-react";
+import { Check, Copy, Download, FileCode2 } from "lucide-react";
+import { resolveBackendUrl } from "../utils/desktop";
 
 interface MarkdownContentProps {
   content: string;
@@ -118,6 +119,22 @@ export const MarkdownContent: React.FC<MarkdownContentProps> = ({
                   <FileCode2 className="w-3 h-3 shrink-0" />
                   <span>{artifactId}</span>
                 </button>
+              );
+            }
+            if (href && href.startsWith("/api/files/")) {
+              const resolvedHref = resolveBackendUrl(href);
+              return (
+                <a
+                  href={resolvedHref}
+                  target="_blank"
+                  rel="noreferrer"
+                  download
+                  className="inline-flex items-center gap-1 mx-0.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-[var(--accent-soft)] text-[var(--text-primary)] border border-[var(--divider)] hover:bg-[var(--accent)] hover:text-[var(--accent-fg)] transition-colors no-underline align-baseline"
+                  title="点击下载或查看生成的文档"
+                >
+                  <Download className="w-3 h-3 shrink-0" />
+                  <span>{children}</span>
+                </a>
               );
             }
             return (

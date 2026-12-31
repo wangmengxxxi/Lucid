@@ -44,7 +44,9 @@ from lucid.core import (
     ToolRouter,
     build_agent_graph,
     create_chat_model,
+    create_deepseek_tool_descriptors,
     create_delegate_dag_tool,
+    create_document_tool_descriptors,
     create_memory_chat_model,
     get_builtin_tools,
     get_workspace_tool_descriptors,
@@ -127,6 +129,8 @@ class RuntimeDependencies:
     enable_mcp: bool = True
     enable_skills: bool = True
     enable_memory_tools: bool = True
+    enable_deepseek_tools: Optional[bool] = None
+    enable_document_tools: bool = True
     enable_dag: bool = True
     enable_scheduler_loop: Optional[bool] = None
 
@@ -346,6 +350,30 @@ def create_app(
         load_skill_tool = skill_registry.create_load_skill_tool()
         memory_tools = create_memory_tools(memory_service)
         workspace_tool_descriptors = get_workspace_tool_descriptors()
+        enable_deepseek_tools = (
+            deps.enable_deepseek_tools
+            if (deps is not None and deps.enable_deepseek_tools is not None)
+            else resolved_settings.deepseek_tools_enabled
+        )
+        enable_document_tools = deps.enable_document_tools if deps is not None else True
+        deepseek_tool_descriptors = (
+            create_deepseek_tool_descriptors(
+                settings=resolved_settings,
+                paths=paths,
+                llm_config_service=llm_config_service,
+            )
+            if enable_deepseek_tools
+            else []
+        )
+        document_tool_descriptors = (
+            create_document_tool_descriptors(
+                settings=resolved_settings,
+                paths=paths,
+                llm_config_service=llm_config_service,
+            )
+            if enable_document_tools
+            else []
+        )
         scheduler_tool_descriptors: list[ToolDescriptor] = []
         enable_memory_tools = deps.enable_memory_tools if deps is not None else True
         enable_dag = deps.enable_dag if deps is not None else True
@@ -382,6 +410,10 @@ def create_app(
                 for t in get_builtin_tools()
             ]
             combined.extend(workspace_tool_descriptors)
+            if deepseek_tool_descriptors:
+                combined.extend(deepseek_tool_descriptors)
+            if document_tool_descriptors:
+                combined.extend(document_tool_descriptors)
             if enable_memory_tools:
                 combined.extend(
                     ToolDescriptor(
@@ -426,6 +458,9 @@ def create_app(
             max_steps=resolved_settings.dag_node_max_steps,
             default_timeout_sec=resolved_settings.dag_node_timeout_sec,
             artifact_offload_chars=resolved_settings.artifact_offload_chars,
+            max_repeat_tool_calls=resolved_settings.agent_max_repeat_tool_calls,
+            max_consecutive_tool_errors=resolved_settings.agent_max_consecutive_tool_errors,
+            max_node_tokens=resolved_settings.agent_max_run_tokens,
         )
         dag_orchestrator = DAGOrchestrator(
             planner=dag_planner,
@@ -463,7 +498,7 @@ def create_app(
             tools_provider=aggregate_tools,
             skill_index_provider=(skill_registry.build_skill_index_prompt if enable_skills else None),
             prompt_builder=prompt_builder,
-            tool_router=ToolRouter(max_tools=26),
+            tool_router=ToolRouter(max_tools=38),
             checkpointer=checkpointer,
             memory_service=memory_service,
             consolidator=consolidator,
@@ -475,6 +510,10 @@ def create_app(
             artifact_offload_chars=resolved_settings.artifact_offload_chars,
             tool_fold_after_turns=resolved_settings.tool_fold_after_turns,
             tool_fold_min_chars=resolved_settings.tool_fold_min_chars,
+            max_steps=resolved_settings.agent_max_steps,
+            max_repeat_tool_calls=resolved_settings.agent_max_repeat_tool_calls,
+            max_consecutive_tool_errors=resolved_settings.agent_max_consecutive_tool_errors,
+            max_run_tokens=resolved_settings.agent_max_run_tokens,
         )
         chat_service = ChatService(
             graph=graph,

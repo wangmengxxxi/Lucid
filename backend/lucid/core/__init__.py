@@ -5,6 +5,14 @@ from .dag_executor import DAGOrchestrator, create_delegate_dag_tool, evaluate_sk
 from .dag_store import DAGRunStore, InMemoryDAGRunStore, PostgresDAGRunStore
 from .graph import build_agent_graph
 from .guard import ApprovalGuard
+from .harness_guard import (
+    AgentLoopGuard,
+    GuardTrigger,
+    LLMCallUsage,
+    RunUsageTracker,
+    estimate_cost_usd,
+    extract_llm_usage,
+)
 from .llm_factory import (
     LLM_PROVIDER_PRESETS,
     build_openai_compatible_chat_model,
@@ -26,6 +34,8 @@ from .state import (
 from .subagent import SubagentRunner, assemble_scoped_tools, extract_output_flags
 from .tool_router import RouteDecision, ToolRouter
 from .tools import (
+    create_deepseek_tool_descriptors,
+    create_document_tool_descriptors,
     get_builtin_tools,
     get_workspace_tool_descriptors,
     list_workspace_directory,
@@ -34,20 +44,24 @@ from .tools import (
 )
 
 __all__ = [
+    "AgentLoopGuard",
     "AgentState",
     "ApprovalGuard",
     "ApprovalStore",
     "DAGOrchestrator",
     "DAGPlanner",
     "DAGRunStore",
+    "GuardTrigger",
     "InMemoryApprovalStore",
     "InMemoryDAGRunStore",
+    "LLMCallUsage",
     "LLM_PROVIDER_PRESETS",
     "PlanValidationError",
     "PostgresApprovalStore",
     "PostgresDAGRunStore",
     "PromptBuilder",
     "RouteDecision",
+    "RunUsageTracker",
     "SubagentRunner",
     "ToolRouter",
     "assemble_scoped_tools",
@@ -55,10 +69,14 @@ __all__ = [
     "build_capability_catalog",
     "build_openai_compatible_chat_model",
     "create_chat_model",
+    "create_deepseek_tool_descriptors",
     "create_delegate_dag_tool",
+    "create_document_tool_descriptors",
     "create_memory_chat_model",
+    "estimate_cost_usd",
     "estimate_messages_tokens",
     "evaluate_skip_condition",
+    "extract_llm_usage",
     "extract_output_flags",
     "fold_old_tool_messages",
     "get_builtin_tools",

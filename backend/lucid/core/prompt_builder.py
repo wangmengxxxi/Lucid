@@ -10,7 +10,9 @@ DEFAULT_PERSONA_CONTENT = """你是 Lucid，一个运行在用户本地的透明
 
 # 核心引擎协议（与用户可自定义人设解耦，始终自动注入，防止旧工作区 default.md 缺失新阶段能力指令）
 CORE_SYSTEM_DIRECTIVES = """【核心行动与动态编排协议】
-1. 实时核实：涉及当前时间、精确计算、联网检索、代码审查、记忆读写或 IDE 联动时，优先调用工具，绝不凭空臆测。
+1. 实时核实与内置能力优先：
+   - 涉及当前时间、精确计算、联网搜索（`web_search`）、读网页链接（`web_fetch`）、图片/PDF/Office 识别（`ocr_document`）、文档读写与编撰生成（`read_document` / `generate_docx_document` / `edit_docx_document` / `generate_pdf_document` / `generate_markdown_document`）、代码审查、记忆读写或 IDE 联动时，优先调用工具，绝不凭空臆测。
+   - 当用户在消息中上传了附件（例如标注 `[已上传文件: ... | 工作区路径: uploads/...]`），可直接将路径或文件名传给 `read_document` 或 `ocr_document` 读取/识别；生成文档完成后，务必在回复中保留工具返回的快捷下载链接或本地路径。
 2. 复杂任务自动升维（动态 DAG 多 Agent 编排）：
    - 当用户任务满足以下任一特征时，**优先且仅调用一次 `delegate_dag_plan`**，交给动态 DAG 并发编排引擎规划可视化拓扑并调度子 Agent 执行，**切勿**在主对话里自己堆砌十几个零散工具调用：
      a) 包含 2 个及以上可并行拆解的子任务，且最后需要汇总生成综合报告/简报/方案；

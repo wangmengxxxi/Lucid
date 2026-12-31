@@ -214,6 +214,24 @@ class LLMConfigService:
                 return p
         return None
 
+    def resolve_provider_credentials(self, provider: str) -> tuple[str, str]:
+        """按提供商标识查找可用的 (api_key, base_url)，优先当前激活方案，其次已保存的同提供商方案。"""
+        target = (provider or "").strip().lower()
+        if not target:
+            return "", ""
+
+        active = self._find_profile(self._active_profile_id)
+        if active is not None and active.api_key.strip():
+            if active.provider == target or target in (active.base_url or "").lower():
+                return active.api_key.strip(), active.base_url.strip()
+
+        for prof in self._profiles:
+            if not prof.api_key.strip():
+                continue
+            if prof.provider == target or target in (prof.base_url or "").lower():
+                return prof.api_key.strip(), prof.base_url.strip()
+        return "", ""
+
     def _apply_to_settings(self) -> None:
         """将当前激活方案实时同步回全局 AppSettings 并通知清空模型实例缓存。"""
         active = self._find_profile(self._active_profile_id)
