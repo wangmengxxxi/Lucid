@@ -1,8 +1,8 @@
 """Agent 核心领域层：模型工厂、状态与裁剪、人设构建、工具路由、LangGraph 状态图与内置工具。"""
 
-from .approval_store import ApprovalStore, InMemoryApprovalStore, PostgresApprovalStore
+from .approval_store import ApprovalStore, InMemoryApprovalStore, PostgresApprovalStore, SqliteApprovalStore
 from .dag_executor import DAGOrchestrator, create_delegate_dag_tool, evaluate_skip_condition
-from .dag_store import DAGRunStore, InMemoryDAGRunStore, PostgresDAGRunStore
+from .dag_store import DAGRunStore, InMemoryDAGRunStore, PostgresDAGRunStore, SqliteDAGRunStore
 from .graph import build_agent_graph
 from .guard import ApprovalGuard
 from .harness_guard import (
@@ -62,6 +62,8 @@ __all__ = [
     "PromptBuilder",
     "RouteDecision",
     "RunUsageTracker",
+    "SqliteApprovalStore",
+    "SqliteDAGRunStore",
     "SubagentRunner",
     "ToolRouter",
     "assemble_scoped_tools",

@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from psycopg_pool import AsyncConnectionPool
 
-from lucid.config import WorkspacePaths
+from lucid.config import SQLiteDatabaseManager, WorkspacePaths, dt_to_iso, iso_to_dt
 from lucid.schemas import ArtifactMeta, ArtifactReadResult, ArtifactSearchHit, ArtifactSearchResult
 
 DEFAULT_TTL_DAYS = 30
@@ -464,3 +464,166 @@ class InMemoryArtifactStore(_BaseFileArtifactMixin):
             self._delete_disk_file(self._items[key].file_path)
             del self._items[key]
         return len(to_remove)
+
+
+class SqliteArtifactStore(_BaseFileArtifactMixin):
+    """基于 SQLite lucid_artifacts + 本地 workspace/artifacts/ 的大引用存储。"""
+
+    def __init__(self, db: SQLiteDatabaseManager, paths: WorkspacePaths) -> None:
+        self._db = db
+        self._paths = paths
+
+    async def save_text(
+        self,
+        *,
+        session_id: str,
+        content: str,
+        source_tool: str = "unknown",
+        title: str = "",
+        run_id: Optional[str] = None,
+        content_type: str = "text/plain",
+        pinned: bool = False,
+    ) -> ArtifactMeta:
+        artifact_id = f"art_{uuid4().hex[:12]}"
+        file_path, sha, line_count = self._write_disk_file(session_id, artifact_id, content)
+        now = datetime.now(timezone.utc)
+        expires_at = None if pinned else now + timedelta(days=DEFAULT_TTL_DAYS)
+        preview = build_artifact_preview(content)
+        resolved_title = title.strip() or f"{source_tool} 输出归档"
+        await self._db.execute_write(
+            """
+            INSERT INTO lucid_artifacts (
+                artifact_id, session_id, run_id, source_tool, title, content_type,
+                char_count, line_count, preview, file_path, sha256, pinned, expires_at, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                artifact_id,
+                session_id,
+                run_id,
+                source_tool,
+                resolved_title,
+                content_type,
+                len(content),
+                line_count,
+                preview,
+                file_path,
+                sha,
+                1 if pinned else 0,
+                dt_to_iso(expires_at),
+                dt_to_iso(now),
+            ),
+        )
+        return ArtifactMeta(
+            artifact_id=artifact_id,
+            session_id=session_id,
+            run_id=run_id,
+            source_tool=source_tool,
+            title=resolved_title,
+            content_type=content_type,
+            char_count=len(content),
+            line_count=line_count,
+            preview=preview,
+            file_path=file_path,
+            sha256=sha,
+            pinned=pinned,
+            expires_at=expires_at,
+            created_at=now,
+        )
+
+    async def get_meta(self, artifact_id: str) -> Optional[ArtifactMeta]:
+        row = await self._db.fetch_one(
+            "SELECT * FROM lucid_artifacts WHERE artifact_id = ?", (artifact_id,)
+        )
+        return self._row_to_meta(row) if row else None
+
+    async def list_artifacts(
+        self,
+        *,
+        session_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> list[ArtifactMeta]:
+        capped = max(1, min(limit, 200))
+        if session_id:
+            rows = await self._db.fetch_all(
+                "SELECT * FROM lucid_artifacts WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
+                (session_id, capped),
+            )
+        else:
+            rows = await self._db.fetch_all(
+                "SELECT * FROM lucid_artifacts ORDER BY created_at DESC LIMIT ?",
+                (capped,),
+            )
+        return [self._row_to_meta(r) for r in rows]
+
+    async def read_lines(
+        self,
+        artifact_id: str,
+        *,
+        start_line: int = 1,
+        end_line: int = 120,
+        max_chars: int = 6000,
+    ) -> Optional[ArtifactReadResult]:
+        meta = await self.get_meta(artifact_id)
+        if meta is None:
+            return None
+        return self._slice_lines(meta, start_line=start_line, end_line=end_line, max_chars=max_chars)
+
+    async def search_content(
+        self,
+        artifact_id: str,
+        *,
+        query: str,
+        context_lines: int = 2,
+        max_hits: int = 8,
+    ) -> Optional[ArtifactSearchResult]:
+        meta = await self.get_meta(artifact_id)
+        if meta is None:
+            return None
+        return self._search_in_text(meta, query=query, context_lines=context_lines, max_hits=max_hits)
+
+    async def set_pinned(self, artifact_id: str, *, pinned: bool) -> Optional[ArtifactMeta]:
+        expires_at = None if pinned else datetime.now(timezone.utc) + timedelta(days=DEFAULT_TTL_DAYS)
+        row = await self._db.execute_write_returning_one(
+            """
+            UPDATE lucid_artifacts
+            SET pinned = ?, expires_at = ?
+            WHERE artifact_id = ?
+            RETURNING *
+            """,
+            (1 if pinned else 0, dt_to_iso(expires_at), artifact_id),
+        )
+        return self._row_to_meta(row) if row else None
+
+    async def count_all(self) -> int:
+        row = await self._db.fetch_one("SELECT COUNT(*) AS cnt FROM lucid_artifacts")
+        return int(row["cnt"]) if row else 0
+
+    async def delete_by_session(self, session_id: str) -> int:
+        items = await self.list_artifacts(session_id=session_id, limit=200)
+        for item in items:
+            if not item.pinned:
+                self._delete_disk_file(item.file_path)
+        return await self._db.execute_write(
+            "DELETE FROM lucid_artifacts WHERE session_id = ? AND pinned = 0", (session_id,)
+        )
+
+    @staticmethod
+    def _row_to_meta(row: dict) -> ArtifactMeta:
+        return ArtifactMeta(
+            artifact_id=row["artifact_id"],
+            session_id=row["session_id"],
+            run_id=row["run_id"],
+            source_tool=row["source_tool"],
+            title=row["title"],
+            content_type=row["content_type"],
+            char_count=int(row["char_count"]),
+            line_count=int(row["line_count"]),
+            preview=row["preview"],
+            file_path=row["file_path"],
+            sha256=row["sha256"],
+            pinned=bool(row["pinned"]),
+            expires_at=iso_to_dt(row["expires_at"]),
+            created_at=iso_to_dt(row["created_at"]) or datetime.now(timezone.utc),
+        )

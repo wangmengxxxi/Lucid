@@ -5,6 +5,7 @@ from typing import Any, Optional, Protocol
 
 from psycopg_pool import AsyncConnectionPool
 
+from lucid.config import SQLiteDatabaseManager, dt_to_iso, iso_to_dt
 from lucid.schemas import MisfirePolicy, ScheduledTaskItem, TaskTriggerType
 
 
@@ -257,3 +258,178 @@ class InMemoryTaskStore:
 
     async def delete(self, task_id: str) -> bool:
         return self._items.pop(task_id, None) is not None
+
+
+class SqliteTaskStore:
+    """基于 SQLite lucid_scheduled_tasks 表的定时任务持久化仓储。"""
+
+    def __init__(self, db: SQLiteDatabaseManager) -> None:
+        self._db = db
+
+    async def create(self, item: ScheduledTaskItem) -> ScheduledTaskItem:
+        row = await self._db.execute_write_returning_one(
+            """
+            INSERT INTO lucid_scheduled_tasks (
+                task_id, name, description, prompt, trigger_type, cron_expr, interval_seconds, run_at,
+                execution_mode, memory_scope, session_id, persona, misfire_policy, misfire_grace_seconds,
+                enabled, next_run_at, last_run_at, last_status, last_summary, last_run_id, run_count,
+                created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING *
+            """,
+            (
+                item.task_id,
+                item.name,
+                item.description,
+                item.prompt,
+                item.trigger_type.value,
+                item.cron_expr,
+                item.interval_seconds,
+                dt_to_iso(item.run_at),
+                item.execution_mode,
+                item.memory_scope,
+                item.session_id,
+                item.persona,
+                item.misfire_policy.value,
+                item.misfire_grace_seconds,
+                1 if item.enabled else 0,
+                dt_to_iso(item.next_run_at),
+                dt_to_iso(item.last_run_at),
+                item.last_status,
+                item.last_summary,
+                item.last_run_id,
+                item.run_count,
+                dt_to_iso(item.created_at),
+                dt_to_iso(item.updated_at),
+            ),
+        )
+        assert row is not None
+        return self._row_to_item(row)
+
+    async def get(self, task_id: str) -> Optional[ScheduledTaskItem]:
+        row = await self._db.fetch_one(
+            "SELECT * FROM lucid_scheduled_tasks WHERE task_id = ?", (task_id,)
+        )
+        return self._row_to_item(row) if row else None
+
+    async def list_all(self, *, enabled_only: bool = False, limit: int = 200) -> list[ScheduledTaskItem]:
+        capped = max(1, min(limit, 500))
+        if enabled_only:
+            rows = await self._db.fetch_all(
+                """
+                SELECT * FROM lucid_scheduled_tasks
+                WHERE enabled = 1
+                ORDER BY COALESCE(next_run_at, created_at) ASC
+                LIMIT ?
+                """,
+                (capped,),
+            )
+        else:
+            rows = await self._db.fetch_all(
+                "SELECT * FROM lucid_scheduled_tasks ORDER BY created_at DESC LIMIT ?",
+                (capped,),
+            )
+        return [self._row_to_item(r) for r in rows]
+
+    async def list_due(self, *, now: datetime, limit: int = 50) -> list[ScheduledTaskItem]:
+        rows = await self._db.fetch_all(
+            """
+            SELECT * FROM lucid_scheduled_tasks
+            WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?
+            ORDER BY next_run_at ASC
+            LIMIT ?
+            """,
+            (dt_to_iso(now), max(1, min(limit, 200))),
+        )
+        return [self._row_to_item(r) for r in rows]
+
+    async def update(self, item: ScheduledTaskItem) -> ScheduledTaskItem:
+        now_iso = dt_to_iso(datetime.now(timezone.utc))
+        row = await self._db.execute_write_returning_one(
+            """
+            UPDATE lucid_scheduled_tasks
+            SET name = ?,
+                description = ?,
+                prompt = ?,
+                trigger_type = ?,
+                cron_expr = ?,
+                interval_seconds = ?,
+                run_at = ?,
+                execution_mode = ?,
+                memory_scope = ?,
+                session_id = ?,
+                persona = ?,
+                misfire_policy = ?,
+                misfire_grace_seconds = ?,
+                enabled = ?,
+                next_run_at = ?,
+                last_run_at = ?,
+                last_status = ?,
+                last_summary = ?,
+                last_run_id = ?,
+                run_count = ?,
+                updated_at = ?
+            WHERE task_id = ?
+            RETURNING *
+            """,
+            (
+                item.name,
+                item.description,
+                item.prompt,
+                item.trigger_type.value,
+                item.cron_expr,
+                item.interval_seconds,
+                dt_to_iso(item.run_at),
+                item.execution_mode,
+                item.memory_scope,
+                item.session_id,
+                item.persona,
+                item.misfire_policy.value,
+                item.misfire_grace_seconds,
+                1 if item.enabled else 0,
+                dt_to_iso(item.next_run_at),
+                dt_to_iso(item.last_run_at),
+                item.last_status,
+                item.last_summary,
+                item.last_run_id,
+                item.run_count,
+                now_iso,
+                item.task_id,
+            ),
+        )
+        return self._row_to_item(row) if row else item
+
+    async def delete(self, task_id: str) -> bool:
+        count = await self._db.execute_write(
+            "DELETE FROM lucid_scheduled_tasks WHERE task_id = ?", (task_id,)
+        )
+        return count > 0
+
+    @staticmethod
+    def _row_to_item(row: dict[str, Any]) -> ScheduledTaskItem:
+        return ScheduledTaskItem(
+            task_id=row["task_id"],
+            name=row["name"],
+            description=row["description"] or "",
+            prompt=row["prompt"],
+            trigger_type=TaskTriggerType(row["trigger_type"]),
+            cron_expr=row["cron_expr"],
+            interval_seconds=row["interval_seconds"],
+            run_at=iso_to_dt(row["run_at"]),
+            execution_mode=row["execution_mode"] or "auto",
+            memory_scope=row["memory_scope"] or "global",
+            session_id=row["session_id"],
+            persona=row["persona"] or "default",
+            misfire_policy=MisfirePolicy(row["misfire_policy"] or "skip"),
+            misfire_grace_seconds=int(row["misfire_grace_seconds"] or 300),
+            enabled=bool(row["enabled"]),
+            next_run_at=iso_to_dt(row["next_run_at"]),
+            last_run_at=iso_to_dt(row["last_run_at"]),
+            last_status=row["last_status"],
+            last_summary=row["last_summary"] or "",
+            last_run_id=row["last_run_id"],
+            run_count=int(row["run_count"] or 0),
+            created_at=iso_to_dt(row["created_at"]) or datetime.now(timezone.utc),
+            updated_at=iso_to_dt(row["updated_at"]) or datetime.now(timezone.utc),
+        )

@@ -11,7 +11,7 @@ router = APIRouter(tags=["System"])
 
 @router.get("/health", response_model=ApiResponse[HealthData], summary="服务健康检查")
 async def health_check(request: Request) -> ApiResponse[HealthData]:
-    """返回服务状态、版本、PostgreSQL 连通性与本地工作区就绪情况。"""
+    """返回服务状态、版本、数据库（SQLite/PostgreSQL）连通性与本地工作区就绪情况。"""
     settings: AppSettings = request.app.state.settings
     paths: WorkspacePaths = request.app.state.paths
     db_manager = getattr(request.app.state, "db_manager", None)

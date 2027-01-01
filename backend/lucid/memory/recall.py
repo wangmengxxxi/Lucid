@@ -102,12 +102,18 @@ class MemoryRecallEngine:
 
     @property
     def retrieval_mode(self) -> str:
+        sqlite_vec = bool(getattr(self._store, "sqlite_vec_enabled", False))
+        fts5 = bool(getattr(self._store, "fts5_enabled", False))
         pgvec = bool(getattr(self._store, "pgvector_enabled", False))
         pgtrgm = bool(getattr(self._store, "pg_trgm_enabled", False))
+        if self._embedding.enabled and sqlite_vec:
+            return "hybrid_sqlite_vec_fts5" if fts5 else "hybrid_sqlite_vec"
         if self._embedding.enabled and pgvec:
             return "hybrid_pgvector_trgm" if pgtrgm else "hybrid_pgvector"
         if self._embedding.enabled:
             return "hybrid_memory_vector"
+        if fts5:
+            return "lexical_sqlite_fts5"
         return "lexical_pg_trgm" if pgtrgm else "lexical_2gram"
 
     async def recall_for_query(

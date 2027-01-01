@@ -7,6 +7,7 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
+from lucid.config import SQLiteDatabaseManager, dt_to_iso, json_dumps, json_loads
 from lucid.schemas import ChatMessageDTO
 
 
@@ -140,3 +141,79 @@ class InMemoryMessageStore:
     async def delete_by_session(self, session_id: str) -> int:
         removed = self._by_session.pop(session_id, [])
         return len(removed)
+
+
+class SqliteMessageStore:
+    """基于 SQLite lucid_messages 表的全量对话持久化仓储（seq_no 自增保证严格顺序）。"""
+
+    def __init__(self, db: SQLiteDatabaseManager) -> None:
+        self._db = db
+
+    async def append_many(
+        self,
+        session_id: str,
+        messages: list[ChatMessageDTO],
+        *,
+        run_id: Optional[str] = None,
+    ) -> int:
+        if not messages:
+            return 0
+        now_iso = dt_to_iso(datetime.now(timezone.utc))
+        async with self._db.transaction() as conn:
+            for msg in messages:
+                await conn.execute(
+                    """
+                    INSERT INTO lucid_messages (
+                        message_id, session_id, run_id, role, content, name, tool_calls, artifact_id, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"msg_{uuid4().hex[:14]}",
+                        session_id,
+                        msg.run_id or run_id,
+                        msg.role,
+                        msg.content,
+                        msg.name,
+                        json_dumps(msg.tool_calls or []),
+                        msg.artifact_id,
+                        now_iso,
+                    ),
+                )
+        return len(messages)
+
+    async def list_by_session(self, session_id: str, *, limit: int = 500) -> list[ChatMessageDTO]:
+        capped = max(1, min(limit, 2000))
+        rows = await self._db.fetch_all(
+            """
+            SELECT role, content, name, tool_calls, run_id, artifact_id
+            FROM lucid_messages
+            WHERE session_id = ?
+            ORDER BY seq_no ASC
+            LIMIT ?
+            """,
+            (session_id, capped),
+        )
+        return [
+            ChatMessageDTO(
+                role=row["role"],
+                content=row["content"] or "",
+                name=row["name"],
+                tool_calls=list(json_loads(row["tool_calls"], []) or []),
+                run_id=row["run_id"],
+                artifact_id=row["artifact_id"],
+            )
+            for row in rows
+        ]
+
+    async def count_human_turns(self, session_id: str) -> int:
+        row = await self._db.fetch_one(
+            "SELECT COUNT(*) AS cnt FROM lucid_messages WHERE session_id = ? AND role = 'human'",
+            (session_id,),
+        )
+        return int(row["cnt"]) if row else 0
+
+    async def delete_by_session(self, session_id: str) -> int:
+        return await self._db.execute_write(
+            "DELETE FROM lucid_messages WHERE session_id = ?", (session_id,)
+        )

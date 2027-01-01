@@ -4,14 +4,14 @@
 
 # Lucid
 
-**基于 LangGraph 与 PostgreSQL 16 的本地可观测 Multi-Agent 运行时**
+**可观测多 Agent 任务编排系统（Agent Harness）· 默认嵌入式 SQLite，可选 PostgreSQL 双后端**
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](./backend)
 [![FastAPI + LangGraph](https://img.shields.io/badge/Engine-FastAPI%20%2B%20LangGraph-009688?style=flat-square)](./backend/lucid/core)
-[![PostgreSQL 16 + pgvector](https://img.shields.io/badge/Storage-PostgreSQL%2016%20%2B%20pgvector-336791?style=flat-square&logo=postgresql&logoColor=white)](./backend/lucid/memory)
+[![SQLite WAL + FTS5 + sqlite-vec](https://img.shields.io/badge/Storage-SQLite%20(WAL%2FFTS5%2Fvec)%20%7C%20PG16-003B57?style=flat-square&logo=sqlite&logoColor=white)](./backend/lucid/memory)
 [![React 19 + TypeScript](https://img.shields.io/badge/Web-React%2019%20%2B%20TypeScript-0F172A?style=flat-square&logo=react&logoColor=61DAFB)](./frontend)
 [![Tauri 2 + Rust](https://img.shields.io/badge/Desktop-Tauri%202%20%2B%20Rust-FFC131?style=flat-square&logo=tauri&logoColor=black)](./desktop)
-[![Tests & Eval](https://img.shields.io/badge/Tests-68%20pytest%20%7C%20344%20Eval-16A34A?style=flat-square)](./BENCHMARKS.md)
+[![Tests & Eval](https://img.shields.io/badge/Tests-73%20pytest%20(%2B4%20PG)%20%7C%20344%20Eval-16A34A?style=flat-square)](./BENCHMARKS.md)
 
 [项目概述](#项目概述) · [系统架构](#系统架构) · [核心能力与当前实现](#核心能力与当前实现) · [关键机制说明](#关键机制说明) · [执行与可靠性边界](#执行与可靠性边界) · [评测与测试口径](#评测与测试口径) · [快速开始](#快速开始)
 
@@ -21,9 +21,9 @@
 
 ## 项目概述
 
-**Lucid** 是一个运行在本地设备上的 Multi-Agent 编排系统与个人 AI 助手。后端基于 **Python 3.11 + FastAPI + LangGraph + PostgreSQL 16** 实现常驻运行内核，通过原生 **MCP（Model Context Protocol）** 与渐进式 **Skill（`SKILL.md`）** 连接外部与本地工具，前端采用 **React 19 + TypeScript** 提供本地 Web 控制台，并通过 **Tauri 2（Rust）** 封装为 Windows 桌面应用。
+**Lucid** 是一个运行在本地设备上的 Multi-Agent 编排系统与个人 AI 助手。后端基于 **Python 3.11 + FastAPI + LangGraph** 实现常驻运行内核，**默认使用零依赖嵌入式 SQLite（`WAL` + `FTS5` + `sqlite-vec`）单文件落盘 `workspace/lucid.db`**，同时通过 `Protocol` 仓储抽象保留 **PostgreSQL 16（`pg_trgm` / `pgvector`）** 服务端模式按配置无缝切换；工具层接入内置 DeepSeek 检索/OCR、Word/PDF/Markdown 编撰、原生 **MCP（Model Context Protocol）** 与渐进式 **Skill（`SKILL.md`）**；前端采用 **React 19 + TypeScript** 提供 Web 控制台，并通过 **Tauri 2（Rust）** 封装为 Windows 桌面应用。
 
-项目围绕 **可观测的执行链路、受控的工具边界、可治理的长期记忆与可恢复的多 Agent 协作** 展开工程落地：每一次记忆召回、工具路由、上下文压缩、子 Agent 并发调度与高危审批拦截均以强类型事件持久化到 PostgreSQL，支持实时查看、脱敏导出与节点级断点续跑，并配套 319 样本自动化量化评测套件用于持续回归。
+项目围绕 **可观测的执行链路、有界防失控护栏、受控的工具边界、可治理的长期记忆与可恢复的多 Agent 协作** 展开工程落地：每一次记忆召回、工具路由、上下文压缩、护栏熔断、子 Agent 并发调度、真实 Token/成本计量与高危审批拦截均以强类型事件持久化落库，支持实时回放、脱敏导出与节点级断点续跑，并配套 **344 样本**自动化量化评测套件持续回归。
 
 <p align="center">
   <img src="./assets/screenshots/01-workspace-overview.png" alt="Lucid 主工作台与执行追踪面板" width="100%" />
@@ -47,18 +47,20 @@
 
 | 能力模块 | 当前实现 |
 | :--- | :--- |
-| **状态图对话引擎** | LangGraph `START → agent_node → tools_node → agent_node` 循环；基于 `AsyncPostgresSaver` 持久化 Checkpoint，独立表 `lucid_messages` 保留 100% 原始历史；内置 `AgentLoopGuard`（步数上限优雅收敛、Doom-Loop 死循环拦截、连续报错熔断与 Token 预算护栏） |
+| **状态图对话引擎** | LangGraph `START → agent_node → tools_node → agent_node` 循环；默认 `AsyncSqliteSaver`（可选 `AsyncPostgresSaver`）持久化 Checkpoint，独立表 `lucid_messages` 保留 100% 原始历史；内置 `AgentLoopGuard`（步数上限优雅收敛、Doom-Loop 死循环拦截、连续报错熔断与 Token 预算护栏） |
+| **双后端持久化底座** | 9 大仓储统一基于 `Protocol` 抽象：默认嵌入式 **SQLite**（`WAL`、`busy_timeout=10000`、写锁 + `BEGIN IMMEDIATE` 原子事务、Checkpointer 独立连接防嵌套冲突）零依赖落盘 `workspace/lucid.db`；设置 `LUCID_DATABASE_URL=postgresql://...` 即可零业务改动切至 PostgreSQL 16 |
+| **内置检索与文档工具** | 接入 DeepSeek 原生 Tool APIs（`/v1/tools/search`、`/v1/tools/fetch`、`/v1/tools/ocr`）与 Word / PDF / Markdown 读写编撰工具（PDF 内存渲染 + 中文字体子集嵌入），生成文件经 `/api/files/` 下载胶囊一键导出 |
 | **后台长任务解耦** | `RunManager` 将 Agent 后台协程与 WebSocket 连接解耦，状态落盘 `lucid_runs`；支持断线重连、多会话并发、运行中插话纠偏（`steer`）、安全取消与重启自愈 |
 | **动态 DAG 编排** | 复杂任务由 `DAGPlanner` 生成 `TaskPlan`，经 Kahn 算法静态校验后由 `asyncio` 并发调度隔离上下文的 `SubagentRunner`，结果写入共享黑板并持久化 `lucid_dag_runs` |
 | **工具路由剪枝** | `ToolRouter` 根据当前查询语义与核心固定工具将多 MCP 候选池动态裁剪至 Top-K（评测中 `36 → 15` 剪枝 `-58.3%`，Recall@15 `100%`，平均延迟 `0.54ms`） |
 | **HITL 审批门控** | `ApprovalGuard` 按 `READ_ONLY / WRITE / EXTERNAL_SIDE_EFFECT` 分级拦截；高危操作落库 `lucid_approvals`，支持批准、改参二次校验后批准与拒绝，且并发 DAG 中同层只读分支零阻塞 |
-| **四层分层记忆** | L1 工作记忆（四级压缩 `-94%` Token）+ L2 本地 `profile.md`（全局准则）+ L3 PG `lucid_facts`（精确事实、版本修订与冲突裁决）+ L4 PG `lucid_episodes`（`pg_trgm` / `pgvector` RRF 混合检索）+ `Artifact` 大输出归档 |
+| **四层分层记忆** | L1 工作记忆（四级压缩 `-94%` Token）+ L2 本地 `profile.md`（全局准则）+ L3 `lucid_facts`（精确事实、版本修订与冲突裁决）+ L4 `lucid_episodes`（SQLite `FTS5` 2-gram BM25 + `sqlite-vec` cosine / PG `pg_trgm` + `pgvector` 混合检索）+ `Artifact` 大输出归档 |
 | **项目级记忆隔离** | 绑定本地文件夹后按规范化路径派生 `memory_scope`（`project:<name>_<hash>`）；对话融合 `[当前项目, global]` 并隔离其他项目，联系人自动归全局，全局 `locked=True` 事实受权威保护 |
 | **原生 MCP 与技能** | 独立连接池管理多 MCP Server（stdio / Streamable HTTP），内置 6 层沙盒防护、连续失败熔断与热重载；支持 `SKILL.md` 渐进式按需加载与 DAG 子节点显式预装 |
 | **本地工作区沙盒** | 会话级挂载本地目录，提供 `list / read / search / write` 四个工具与右侧目录树预览；基于 `Path.resolve().relative_to` 防穿越并禁读 `.env`，写入操作强制走 HITL 审批 |
-| **结构化行为审计** | 强类型 `LucidEvent` 覆盖召回、路由、压缩、模型输入、真实 Token/成本（`/api/metrics/harness`）、护栏熔断、工具入出参、DAG 与审批全链路，落盘 `lucid_audit_events` 并经递归脱敏，支持前端筛选与 JSON 导出 |
+| **结构化行为审计** | 强类型 `LucidEvent` 覆盖召回、路由、压缩、模型输入、真实 Token/成本（`/api/metrics/tools`、`/api/metrics/harness`）、护栏熔断、工具入出参、DAG 与审批全链路，落盘 `lucid_audit_events` 并经递归脱敏，支持前端筛选与 JSON 导出 |
 | **在线模型切换 & 调度** | `LLMConfigService` 支持多组 OpenAI 兼容模型配置持久化、脱敏展示、连通测试与零重启热切换；`HeartbeatScheduler` 提供零依赖 5 段 Cron 定时唤醒与 `winotify` 系统通知 |
-| **桌面客户端封装** | Tauri 2（Rust）Windows 桌面壳：单实例唤醒、关窗最小化系统托盘、全局快捷键（`Alt+Space` / `Ctrl+Shift+L`），启动自动探活并无窗口托管本地 Python 后端 |
+| **桌面客户端封装** | Tauri 2（Rust）Windows 桌面壳：单实例唤醒、关窗最小化系统托盘、全局快捷键（`Alt+Space` / `Ctrl+Shift+L`），启动自动探活并无窗口托管本地 Python 后端（零 PostgreSQL 依赖） |
 
 ---
 
@@ -86,7 +88,7 @@
 为避免副作用操作失控，同时防止整图冻结拖慢并行任务，`ApprovalGuard`（`lucid/core/guard.py`）与 `ApprovalService`（`lucid/service/approval_service.py`）实现了独立的数据库持久化审批状态机：
 
 - **执行前拦截**：命中 `WRITE` 或 `EXTERNAL_SIDE_EFFECT` 风险等级的工具时，拦截器将原始入参、风险说明和过期时间写入 `lucid_approvals`，并向模型返回占位 `ToolMessage` 阻止重复重试；同层只读工具与并行 DAG 分支不受阻塞。
-- **改参二次校验与原子防重放**：前端内嵌表单支持 `approve`、`edit_and_approve`（修改后的参数必须通过目标工具原装 Pydantic `args_schema` 校验）与 `reject`；真正放行前先在 PostgreSQL 中执行 `claim_pending` 原子抢占，确保并发双击仅执行一次。
+- **改参二次校验与原子防重放**：前端内嵌表单支持 `approve`、`edit_and_approve`（修改后的参数必须通过目标工具原装 Pydantic `args_schema` 校验）与 `reject`；真正放行前先在数据库中执行 `claim_pending` 原子抢占（SQLite `BEGIN IMMEDIATE` + `UPDATE ... RETURNING *` / PG 行锁），确保并发双击仅执行一次。
 - **作用域联动冲突预警**：拦截高危调用时，自动检索 `[memory_scope, "global"]` 下的待裁决记忆冲突；若工具入参命中冲突实体或旧/新值，立即在审批卡片中挂载冲突提示，避免按过时或矛盾参数落盘。
 
 <p align="center">
@@ -105,7 +107,7 @@ Lucid 将「会话历史展示」「模型送模窗口」和「长期结构化�
 - **L2 / L3 / L4 长期记忆治理**：
   - `L2`（`profile.md`）：人类可直接编辑的全局常驻规则；
   - `L3`（`lucid_facts`）：精确事实与规则库，具备版本修订留痕（`lucid_memory_revisions`）、占位符与瞬时快照拦截、语义等价去重、同主体跨键冲突检测、跨 L2 画像冲突检测及一键「记忆体检」；
-  - `L4`（`lucid_episodes` + `artifacts/`）：情景摘要支持 `pg_trgm` + 可选 `pgvector` RRF 混合检索，并沿 `supersedes_id` 多跳衰减继承（`0.92^hop`）确保多阶段演进链最新结论排在 Top-1。
+  - `L4`（`lucid_episodes` + `artifacts/`）：情景摘要默认基于 SQLite **`FTS5` 2-gram BM25 + `sqlite-vec`（`distance_metric=cosine`）** 混合检索（PG 模式使用 `pg_trgm` + `pgvector`），并沿 `supersedes_id` 多跳衰减继承（`0.92^hop`）确保多阶段演进链最新结论排在 Top-1；向量维度变更或扩展缺失时自动保留 `embedding_blob` 并平滑降级至余弦/词法检索，全局 Top-40 过滤后若结果不足自动触发兜底补扫，避免小众项目召回饿死。
 - **项目级 `memory_scope` 隔离与融合**：
   - 会话挂载本地文件夹后自动派生 `project:<folder>_<hash>`，同目录多会话共享项目私库；
   - 联系人（`contact`）在显式工具与后台提炼两条链路均自动写回 `global`，其余项目事实留在当前 `memory_scope`；
@@ -130,6 +132,27 @@ Lucid 将「会话历史展示」「模型送模窗口」和「长期结构化�
 
 ---
 
+### 5. Agent Harness 有界护栏、文档下载胶囊与真实计量
+
+为避免多步任务陷入死循环或静默烧光 Token，`AgentLoopGuard`（`lucid/core/harness_guard.py`）与 `RunUsageTracker` 在主循环与子 Agent 两侧落地了四道有界护栏与真实计量：
+
+- **四道护栏**：到达 `max_steps` 剥离工具优雅收敛、同参重复调用 `doom_loop` 首次纠偏/再次熔断、连续工具报错自动停止、累计真实 `usage_metadata` Token 触发预算熔断；
+- **真实计量与文档交付**：上游真实 Token、缓存命中与估算成本写入 `ai_message` 审计事件并在对话顶部摘要胶囊实时显示，同时经 `/api/metrics/harness` 聚合统计；内置 Word / PDF / Markdown 生成工具的产物自动渲染为 `/api/files/` 可点击下载胶囊。
+
+<p align="center">
+  <img src="./assets/screenshots/06-harness-usage-and-download.png" alt="SQLite FTS5 审计时间轴、Token 计量胶囊与三格式文档下载胶囊" width="100%" />
+  <br />
+  <sub>▲ Web 端实机界面（隔离 SQLite 演示数据）：顶部胶囊实时汇总真实 Token（<code>18.4k tok</code>）、步骤与耗时，回复区内置 PDF / Word / Markdown 下载胶囊，右侧透明审计台展示 SQLite FTS5 召回与 <code>ToolRouter</code> 剪枝轨迹</sub>
+</p>
+
+<p align="center">
+  <img src="./assets/screenshots/07-harness-guard-convergence.png" alt="AgentLoopGuard 死循环熔断与优雅收敛展开轨迹" width="100%" />
+  <br />
+  <sub>▲ <code>AgentLoopGuard</code> 熔断演示（隔离 SQLite 演示数据）：命中 <code>doom_loop</code> 护栏后高亮标记「护栏熔断 1」，展开即可核验系统治理与收敛总结步骤</sub>
+</p>
+
+---
+
 ## 执行与可靠性边界
 
 项目在应用层落实了 6 道安全防线，同时明确记录当前实现的工程边界（不将其夸大为操作系统级隔离）：
@@ -144,16 +167,17 @@ Lucid 将「会话历史展示」「模型送模窗口」和「长期结构化�
 
 **当前已知边界与取舍**
 - **非 OS 级容器沙盒**：路径校验、环境变量清洗与命令白名单用于防范误操作与常见注入，但本地 MCP 子进程仍运行在当前宿主用户权限下，不能替代容器、低权限账号或虚拟机隔离。
-- **外部副作用无跨系统分布式事务**：PG Checkpoint 与 `lucid_dag_runs` 保障本地状态机与节点产物可恢复，但对已发往外部服务（如真实 SMTP 发信）的网络调用不保证跨系统 Exactly-Once。
+- **嵌入式向量检索边界**：`sqlite-vec`（当前锁定 `>=0.1.9,<0.2.0`）采用纯 C + SIMD 暴力精确扫描（100% 召回），本机实测 `1024` 维 × `2,000` 条 `Top-40` 查询约 `4.32ms`，非常适合个人桌面记忆库（`<5 万` 条）；若扩展至百万级文档库或高并发多写，可切换至 `PostgreSQL + pgvector` 或专用向量库（如 LanceDB）。
+- **外部副作用无跨系统分布式事务**：Checkpoint 与 `lucid_dag_runs` 保障本地状态机与节点产物可恢复，但对已发往外部服务（如真实 SMTP 发信）的网络调用不保证跨系统 Exactly-Once。
 - **L2 画像为全局共享**：`profile.md` 定位为跨对话与项目的全局最高准则，不按项目隔离；项目差异化约定需记录在 L3 精确事实中。
 - **异步协作式取消**：运行中途取消或单节点超时依赖 `asyncio` 取消与子进程回收，无法保证已卡在底层同步阻塞 I/O 中的外部请求毫秒级立刻中断。
-- **评测口径区分**：259 条离线样本使用确定性替身验证逻辑、压缩率、并发加速与安全拦截，不依赖外部模型；60 条真实模型路由指标基于 `deepseek-chat` 实测，切换其他模型提供商时准确率与耗时需按相同脚本重新测量。
+- **评测口径区分**：269 条离线样本使用确定性替身验证逻辑、压缩率、并发加速、护栏与安全拦截，不依赖外部模型；75 条真实模型样本（60 路由 + 15 多轮端到端）基于 `deepseek-chat` 实测，切换其他模型提供商时准确率与耗时需按相同脚本重新测量。
 
 ---
 
 ## 评测与测试口径
 
-- **工程回归测试**：`pytest` 共 **62 项**测试全部通过（覆盖单 Agent/WS 流式、四层记忆与项目隔离、动态 DAG 编排、HITL 状态机与定时调度、后台长任务、安全红线、在线模型配置以及 PostgreSQL 16 真实数据库集成测试）。
+- **工程回归测试**：`pytest` 共 **77 项**测试（含 **73 项**零外依单元与 SQLite/FTS5/`sqlite-vec` 真实集成测试 + **4 项**可选 PostgreSQL 16 集成测试），覆盖单 Agent/WS 流式、四层记忆与项目隔离、动态 DAG 编排、HITL 状态机与定时调度、后台长任务、Harness 有界护栏、DeepSeek/文档工具、安全红线及双后端存储。
 - **四维 + 端到端量化评测套件**：[`backend/tests/eval/`](./backend/tests/eval) 共 **344 条样本**（269 离线确定性 + 60 真模型路由 + 15 真模型多轮端到端任务），完整报表与逐项数据见 **[BENCHMARKS.md](./BENCHMARKS.md)**。
 
 | 评测维度 | 样本规模 | 实测结果 | 评测性质 |
@@ -180,21 +204,21 @@ Lucid 将「会话历史展示」「模型送模窗口」和「长期结构化�
 Lucid/
 ├── backend/                     # Python 3.11 后端服务、LangGraph 内核、DAG 编排与四层记忆
 │   ├── lucid/
-│   │   ├── api/                 # FastAPI REST 与 WebSocket 路由（chat / session / memory / dag / approval / mcp / llm / task）
-│   │   ├── config/              # 强类型配置、PG16 自动建库建表与安全边界校验
-│   │   ├── core/                # LangGraph 主脑、ToolRouter、Dynamic DAG、SubagentRunner、ApprovalGuard、工作区工具、LLM 工厂
+│   │   ├── api/                 # FastAPI REST 与 WebSocket 路由（chat / session / memory / dag / approval / mcp / llm / task / file / metrics）
+│   │   ├── config/              # 强类型配置、SQLite (WAL/FTS5/sqlite-vec) 与 PG16 双后端连接管理、安全边界校验
+│   │   ├── core/                # LangGraph 主脑、AgentLoopGuard、ToolRouter、Dynamic DAG、SubagentRunner、ApprovalGuard、DeepSeek/文档/工作区工具、LLM 工厂
 │   │   ├── mcp/                 # 原生 MCP 管理器、6 层沙盒校验、熔断器与热重载
-│   │   ├── memory/              # L1-L4 记忆存储、混合召回、后台提炼、冲突治理、体检与 Artifact 归档
-│   │   ├── observability/       # 事件总线、PG 审计表与递归脱敏
+│   │   ├── memory/              # L1-L4 记忆存储（SQLite/PG/内存）、混合召回、后台提炼、冲突治理、体检与 Artifact 归档
+│   │   ├── observability/       # 事件总线、SQLite/PG 审计表、指标聚合与递归脱敏
 │   │   ├── scheduler/           # 5 段 Cron 异步心跳调度器与 winotify 通知
 │   │   ├── service/             # ChatService / RunManager / ApprovalService / MemoryService / LLMConfigService / SessionStore
 │   │   └── skills/              # 渐进式 Skill 注册中心与在线编辑
 │   ├── mcp_servers/             # 内置本地 MCP 服务（Web 搜索 / 邮件草稿 / 代码审查沙盒）
-│   └── tests/                   # 62 项单元与 PG16 集成测试 + eval/（319 样本四维量化评测套件）
+│   └── tests/                   # 77 项单元与 SQLite/PG 集成测试 + eval/（344 样本量化评测套件）
 ├── frontend/                    # React 19 + Vite + TypeScript Web 控制台
 ├── desktop/                     # Tauri 2 (Rust) Windows 桌面客户端封装
-├── assets/                      # Logo、系统架构图（SVG/PNG）与实机截图
-└── BENCHMARKS.md                # 319 样本量化评测完整报表
+├── assets/                      # Logo、系统架构图（SVG/PNG）与实机截图（01~07）
+└── BENCHMARKS.md                # 344 样本量化评测完整报表
 ```
 
 ---
@@ -203,22 +227,22 @@ Lucid/
 
 ### 1. 后端服务、测试与评测
 
-需要 **Python 3.11+**、**PostgreSQL 16**（首次启动自动建库建表并尝试启用 `pg_trgm` / `pgvector`）以及 OpenAI 兼容模型 API Key（也可启动后在前端「模型设置」页在线配置与热切换）。
+仅需 **Python 3.11+** 与 OpenAI 兼容模型 API Key（也可启动后在前端「模型设置」页在线配置与热切换）。**默认使用嵌入式 SQLite（`LUCID_DATABASE_URL=sqlite://`），无需安装 PostgreSQL**；如需切至服务端模式，在 `.env` 中填入 `postgresql://...` 即可。
 
 ```powershell
 cd backend
 
-# 1. 复制环境变量模板并填写数据库连接串与模型配置
+# 1. 复制环境变量模板并填写模型 API Key（数据库默认 sqlite:// 开箱即用）
 copy .env.example .env
 
-# 2. 运行全部 62 项单元测试与 PostgreSQL 16 集成测试
-.\.venv\Scripts\python.exe -m pytest -v
+# 2. 运行全部 73 项非 PG 测试（含 SQLite/FTS5/sqlite-vec 真实集成测试）
+.\.venv\Scripts\python.exe -m pytest -k "not postgres" -v
 
-# 3. 运行量化评测套件（--offline 离线约 3 秒；--live 含 60 例真实大模型并发路由）
+# 3. 运行量化评测套件（--offline 离线 269 样本约 3.6 秒；--live 含 75 条真模型基准）
 .\.venv\Scripts\python.exe tests\eval\run_all_evals.py --offline
 .\.venv\Scripts\python.exe tests\eval\run_all_evals.py --live --concurrency 6
 
-# 4. 启动本地后端服务（默认监听 http://127.0.0.1:8765）
+# 4. 启动本地后端服务（默认监听 http://127.0.0.1:8765，自动创建 workspace/lucid.db）
 .\.venv\Scripts\python.exe -m lucid.main
 ```
 

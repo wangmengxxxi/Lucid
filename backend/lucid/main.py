@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import logging
 import sys
-from typing import Any, AsyncIterator, Callable, Optional, Sequence
+from typing import Any, AsyncIterator, Callable, Optional, Sequence, Union
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,6 +22,7 @@ from lucid.api import api_router
 from lucid.config import (
     AppSettings,
     DatabaseManager,
+    SQLiteDatabaseManager,
     WorkspacePaths,
     build_allowed_origins,
     get_settings,
@@ -40,6 +41,8 @@ from lucid.core import (
     PostgresApprovalStore,
     PostgresDAGRunStore,
     PromptBuilder,
+    SqliteApprovalStore,
+    SqliteDAGRunStore,
     SubagentRunner,
     ToolRouter,
     build_agent_graph,
@@ -67,16 +70,20 @@ from lucid.memory import (
     PostgresMemoryStore,
     PostgresMessageStore,
     ProfileStore,
+    SqliteArtifactStore,
+    SqliteMemoryStore,
+    SqliteMessageStore,
     create_embedding_client,
     create_memory_tools,
 )
-from lucid.observability import AuditEventStore, EventBus, PostgresAuditStore
+from lucid.observability import AuditEventStore, EventBus, PostgresAuditStore, SqliteAuditStore
 from lucid.scheduler import (
     DesktopNotifier,
     HeartbeatScheduler,
     InMemoryNotifier,
     InMemoryTaskStore,
     PostgresTaskStore,
+    SqliteTaskStore,
     TaskStore,
     WinotifyNotifier,
     create_scheduler_tool_descriptors,
@@ -93,6 +100,8 @@ from lucid.service import (
     RunManager,
     RunStore,
     SessionStore,
+    SqliteRunStore,
+    SqliteSessionStore,
 )
 from lucid.skills import SkillRegistry
 
@@ -166,7 +175,9 @@ def create_app(
         prompt_builder = PromptBuilder(paths, profile_store=profile_store)
         prompt_builder.ensure_default_persona()
 
-        managed_db: Optional[DatabaseManager] = None
+        managed_db: Optional[Union[DatabaseManager, SQLiteDatabaseManager]] = None
+        fts5_enabled = False
+        sqlite_vec_enabled = False
         pg_trgm_enabled = False
         pgvector_enabled = False
 
@@ -186,34 +197,34 @@ def create_app(
             task_store: TaskStore = deps.task_store or InMemoryTaskStore()
             run_store: RunStore = deps.run_store or InMemoryRunStore()
             notifier: DesktopNotifier = deps.notifier or InMemoryNotifier()
-        else:
-            managed_db = DatabaseManager(resolved_settings)
-            await managed_db.startup()
-            db_manager = managed_db
-            assert managed_db.pool is not None
-            pg_trgm_enabled = managed_db.pg_trgm_enabled
-            pgvector_enabled = managed_db.pgvector_enabled
-            session_store = PostgresSessionStore(managed_db.pool)
-            audit_store = PostgresAuditStore(managed_db.pool)
-            checkpointer = managed_db.checkpointer
+        elif resolved_settings.is_sqlite:
+            sqlite_db = SQLiteDatabaseManager(resolved_settings)
+            await sqlite_db.startup()
+            managed_db = sqlite_db
+            db_manager = sqlite_db
+            fts5_enabled = sqlite_db.fts5_enabled
+            sqlite_vec_enabled = sqlite_db.sqlite_vec_enabled
+            session_store = SqliteSessionStore(sqlite_db)
+            audit_store = SqliteAuditStore(sqlite_db)
+            checkpointer = sqlite_db.checkpointer
             message_store = (
                 deps.message_store
                 if (deps is not None and deps.message_store is not None)
-                else PostgresMessageStore(managed_db.pool)
+                else SqliteMessageStore(sqlite_db)
             )
             memory_store = (
                 deps.memory_store
                 if (deps is not None and deps.memory_store is not None)
-                else PostgresMemoryStore(
-                    managed_db.pool,
-                    pg_trgm_enabled=pg_trgm_enabled,
-                    pgvector_enabled=pgvector_enabled,
+                else SqliteMemoryStore(
+                    sqlite_db,
+                    fts5_enabled=fts5_enabled,
+                    sqlite_vec_enabled=sqlite_vec_enabled,
                 )
             )
             artifact_store = (
                 deps.artifact_store
                 if (deps is not None and deps.artifact_store is not None)
-                else PostgresArtifactStore(managed_db.pool, paths)
+                else SqliteArtifactStore(sqlite_db, paths)
             )
             embedding_client = (
                 deps.embedding_client
@@ -223,22 +234,85 @@ def create_app(
             dag_store = (
                 deps.dag_store
                 if (deps is not None and deps.dag_store is not None)
-                else PostgresDAGRunStore(managed_db.pool)
+                else SqliteDAGRunStore(sqlite_db)
             )
             approval_store = (
                 deps.approval_store
                 if (deps is not None and deps.approval_store is not None)
-                else PostgresApprovalStore(managed_db.pool)
+                else SqliteApprovalStore(sqlite_db)
             )
             task_store = (
                 deps.task_store
                 if (deps is not None and deps.task_store is not None)
-                else PostgresTaskStore(managed_db.pool)
+                else SqliteTaskStore(sqlite_db)
             )
             run_store = (
                 deps.run_store
                 if (deps is not None and deps.run_store is not None)
-                else PostgresRunStore(managed_db.pool)
+                else SqliteRunStore(sqlite_db)
+            )
+            notifier = (
+                deps.notifier
+                if (deps is not None and deps.notifier is not None)
+                else WinotifyNotifier(
+                    app_id=f"{resolved_settings.app_name} AI 管家",
+                    enabled=resolved_settings.desktop_notifications_enabled,
+                )
+            )
+        else:
+            pg_db = DatabaseManager(resolved_settings)
+            await pg_db.startup()
+            managed_db = pg_db
+            db_manager = pg_db
+            assert pg_db.pool is not None
+            pg_trgm_enabled = pg_db.pg_trgm_enabled
+            pgvector_enabled = pg_db.pgvector_enabled
+            session_store = PostgresSessionStore(pg_db.pool)
+            audit_store = PostgresAuditStore(pg_db.pool)
+            checkpointer = pg_db.checkpointer
+            message_store = (
+                deps.message_store
+                if (deps is not None and deps.message_store is not None)
+                else PostgresMessageStore(pg_db.pool)
+            )
+            memory_store = (
+                deps.memory_store
+                if (deps is not None and deps.memory_store is not None)
+                else PostgresMemoryStore(
+                    pg_db.pool,
+                    pg_trgm_enabled=pg_trgm_enabled,
+                    pgvector_enabled=pgvector_enabled,
+                )
+            )
+            artifact_store = (
+                deps.artifact_store
+                if (deps is not None and deps.artifact_store is not None)
+                else PostgresArtifactStore(pg_db.pool, paths)
+            )
+            embedding_client = (
+                deps.embedding_client
+                if (deps is not None and deps.embedding_client is not None)
+                else create_embedding_client(resolved_settings)
+            )
+            dag_store = (
+                deps.dag_store
+                if (deps is not None and deps.dag_store is not None)
+                else PostgresDAGRunStore(pg_db.pool)
+            )
+            approval_store = (
+                deps.approval_store
+                if (deps is not None and deps.approval_store is not None)
+                else PostgresApprovalStore(pg_db.pool)
+            )
+            task_store = (
+                deps.task_store
+                if (deps is not None and deps.task_store is not None)
+                else PostgresTaskStore(pg_db.pool)
+            )
+            run_store = (
+                deps.run_store
+                if (deps is not None and deps.run_store is not None)
+                else PostgresRunStore(pg_db.pool)
             )
             notifier = (
                 deps.notifier
@@ -334,6 +408,8 @@ def create_app(
             recall_engine=recall_engine,
             consolidator=consolidator,
             message_store=message_store,
+            fts5_enabled=fts5_enabled,
+            sqlite_vec_enabled=sqlite_vec_enabled,
             pg_trgm_enabled=pg_trgm_enabled,
             pgvector_enabled=pgvector_enabled,
         )

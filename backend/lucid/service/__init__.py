@@ -5,8 +5,8 @@ from .chat_service import ChatService, SessionNotFoundError
 from .llm_config_service import LLMConfigService
 from .memory_service import MemoryService
 from .run_manager import RunManager, RunNotFoundError
-from .run_store import InMemoryRunStore, PostgresRunStore, RunStore
-from .session_store import InMemorySessionStore, PostgresSessionStore, SessionStore
+from .run_store import InMemoryRunStore, PostgresRunStore, RunStore, SqliteRunStore
+from .session_store import InMemorySessionStore, PostgresSessionStore, SessionStore, SqliteSessionStore
 
 __all__ = [
     "ApprovalNotFoundError",
@@ -23,4 +23,6 @@ __all__ = [
     "RunStore",
     "SessionNotFoundError",
     "SessionStore",
+    "SqliteRunStore",
+    "SqliteSessionStore",
 ]

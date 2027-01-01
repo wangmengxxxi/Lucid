@@ -54,6 +54,8 @@ class MemoryService:
         recall_engine: MemoryRecallEngine,
         consolidator: MemoryConsolidator,
         message_store: Optional[MessageStore] = None,
+        fts5_enabled: bool = False,
+        sqlite_vec_enabled: bool = False,
         pg_trgm_enabled: bool = False,
         pgvector_enabled: bool = False,
     ) -> None:
@@ -64,6 +66,8 @@ class MemoryService:
         self._recall = recall_engine
         self._consolidator = consolidator
         self._messages = message_store
+        self._fts5_enabled = fts5_enabled
+        self._sqlite_vec_enabled = sqlite_vec_enabled
         self._pg_trgm_enabled = pg_trgm_enabled
         self._pgvector_enabled = pgvector_enabled
 
@@ -490,6 +494,8 @@ class MemoryService:
             active_episodes=counts["active_episodes"],
             artifacts_count=artifacts_count,
             retrieval_mode=self.retrieval_mode,
+            fts5_enabled=self._fts5_enabled,
+            sqlite_vec_enabled=self._sqlite_vec_enabled,
             pg_trgm_enabled=self._pg_trgm_enabled,
             pgvector_enabled=self._pgvector_enabled,
             embedding_enabled=self._embedding.enabled,

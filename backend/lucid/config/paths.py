@@ -6,7 +6,7 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class WorkspacePaths:
-    """集中定义 workspace/ 下的本地目录与可读配置文件位置（核心结构化数据已统一迁至 PostgreSQL）。"""
+    """集中定义 workspace/ 下的本地目录与可读配置文件位置（默认 SQLite 嵌入式数据库位于 workspace/lucid.db）。"""
 
     root: Path
 
@@ -53,6 +53,10 @@ class WorkspacePaths:
     @property
     def llm_config_path(self) -> Path:
         return self.root / "llm_config.json"
+
+    @property
+    def sqlite_db_path(self) -> Path:
+        return self.root / "lucid.db"
 
     def ensure_dirs(self) -> None:
         """按需创建所有运行时基础目录（幂等操作）。"""

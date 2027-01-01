@@ -4,6 +4,7 @@ from .artifact_store import (
     ArtifactStore,
     InMemoryArtifactStore,
     PostgresArtifactStore,
+    SqliteArtifactStore,
     build_artifact_preview,
     build_artifact_reference_card,
 )
@@ -20,9 +21,10 @@ from .memory_store import (
     MemoryStore,
     PostgresMemoryStore,
 )
-from .message_store import InMemoryMessageStore, MessageStore, PostgresMessageStore
+from .message_store import InMemoryMessageStore, MessageStore, PostgresMessageStore, SqliteMessageStore
 from .profile_store import DEFAULT_PROFILE_CONTENT, ProfileStore
 from .recall import MemoryRecallEngine
+from .sqlite_memory_store import SqliteMemoryStore
 from .tokenizer import (
     build_search_tokens_text,
     cosine_similarity,
@@ -52,6 +54,9 @@ __all__ = [
     "PostgresMemoryStore",
     "PostgresMessageStore",
     "ProfileStore",
+    "SqliteArtifactStore",
+    "SqliteMemoryStore",
+    "SqliteMessageStore",
     "build_artifact_preview",
     "build_artifact_reference_card",
     "build_search_tokens_text",

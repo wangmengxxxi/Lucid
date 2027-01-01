@@ -3,6 +3,7 @@
 from functools import lru_cache
 import json
 from pathlib import Path
+import re
 from typing import Annotated, Literal
 from urllib.parse import urlsplit, urlunsplit
 
@@ -43,13 +44,13 @@ class AppSettings(BaseSettings):
         description="是否允许通过 MCP 配置直接拉起系统 Shell 解释器（默认关闭防命令注入）",
     )
 
-    # PostgreSQL 持久化配置
+    # 持久化配置（默认嵌入式 SQLite，亦支持切换为 PostgreSQL 服务端模式）
     database_url: str = Field(
-        default="postgresql://postgres:postgres@127.0.0.1:5432/lucid",
-        description="PostgreSQL 连接字符串（如 postgresql://user:pass@host:5432/lucid）",
+        default="sqlite://",
+        description="数据库连接串：默认 sqlite:// 自动落在 <workspace_dir>/lucid.db，亦支持 sqlite:///path/to/lucid.db 或 postgresql://user:pass@host:5432/lucid",
     )
-    db_pool_min_size: int = Field(default=1, ge=1, le=50, description="连接池最小连接数")
-    db_pool_max_size: int = Field(default=10, ge=1, le=100, description="连接池最大连接数")
+    db_pool_min_size: int = Field(default=1, ge=1, le=50, description="PostgreSQL 连接池最小连接数")
+    db_pool_max_size: int = Field(default=10, ge=1, le=100, description="PostgreSQL 连接池最大连接数")
 
     # 本地工作区目录（存放本地可读 Markdown 人设/核心画像、MCP 配置与可选日志）
     workspace_dir: Path = Field(
@@ -211,8 +212,9 @@ class AppSettings(BaseSettings):
     @classmethod
     def _validate_database_url(cls, value: str) -> str:
         raw = value.strip()
-        if not (raw.startswith("postgresql://") or raw.startswith("postgres://")):
-            raise ValueError("database_url 必须以 postgresql:// 或 postgres:// 开头")
+        allowed = ("sqlite://", "postgresql://", "postgres://")
+        if not raw.startswith(allowed):
+            raise ValueError("database_url 必须以 sqlite://、postgresql:// 或 postgres:// 开头")
         return raw
 
     @field_validator("workspace_dir", mode="after")
@@ -232,8 +234,45 @@ class AppSettings(BaseSettings):
             raise ValueError("context_soft_token_ratio 必须小于 context_hard_token_ratio")
         return self
 
+    @property
+    def is_sqlite(self) -> bool:
+        return self.database_url.startswith("sqlite://")
+
+    @property
+    def is_postgres(self) -> bool:
+        return self.database_url.startswith(("postgresql://", "postgres://"))
+
+    def resolved_sqlite_path(self) -> str:
+        """解析 SQLite 文件路径；sqlite:// 默认落在 <workspace_dir>/lucid.db。"""
+        if not self.is_sqlite:
+            raise ValueError("当前 database_url 不是 SQLite 连接串")
+        raw = self.database_url.strip()
+        if raw in ("sqlite://", "sqlite:///"):
+            return str((self.workspace_dir / "lucid.db").resolve())
+        if raw == "sqlite:///:memory:":
+            return ":memory:"
+        # 剥离 sqlite:///（保留绝对路径）或 sqlite:// 相对路径前缀
+        if raw.startswith("sqlite:///"):
+            path_part = raw[len("sqlite:///") :]
+        else:
+            path_part = raw[len("sqlite://") :]
+        if path_part == ":memory:":
+            return ":memory:"
+        # 兼容 URL 风格 /C:/path/to/db 与 POSIX /abs/path/to/db
+        if re.match(r"^/[A-Za-z]:[\\/]", path_part):
+            path_part = path_part[1:]
+        candidate = Path(path_part).expanduser()
+        if not candidate.is_absolute():
+            candidate = self.workspace_dir / candidate
+        return str(candidate.resolve())
+
     def masked_database_url(self) -> str:
         """返回隐藏密码后的数据库连接串，安全用于启动日志与健康检查。"""
+        if self.is_sqlite:
+            resolved = self.resolved_sqlite_path()
+            if resolved == ":memory:":
+                return "sqlite:///:memory:"
+            return f"sqlite:///{Path(resolved).as_posix()}"
         parts = urlsplit(self.database_url)
         if not parts.password:
             return self.database_url

@@ -20,6 +20,8 @@ def test_settings_defaults_and_cors_parsing(tmp_path: Path, monkeypatch) -> None
 
     assert settings.app_name == "Lucid"
     assert settings.port == 9001
+    assert settings.is_postgres is True
+    assert settings.is_sqlite is False
     assert settings.db_pool_min_size == 2
     assert settings.db_pool_max_size == 8
     assert settings.masked_database_url() == "postgresql://lucid:***@db.example.local:5432/lucid"
@@ -27,9 +29,29 @@ def test_settings_defaults_and_cors_parsing(tmp_path: Path, monkeypatch) -> None
     assert settings.cors_origins == ["http://localhost:3000", "tauri://localhost"]
 
 
+def test_settings_default_is_sqlite(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("LUCID_DATABASE_URL", raising=False)
+    settings = AppSettings(_env_file=None, workspace_dir=tmp_path / "ws")
+
+    assert settings.database_url == "sqlite://"
+    assert settings.is_sqlite is True
+    assert settings.is_postgres is False
+    expected_db = (tmp_path / "ws" / "lucid.db").resolve()
+    assert Path(settings.resolved_sqlite_path()) == expected_db
+    assert settings.masked_database_url() == f"sqlite:///{expected_db.as_posix()}"
+
+    mem_settings = AppSettings(_env_file=None, database_url="sqlite:///:memory:")
+    assert mem_settings.resolved_sqlite_path() == ":memory:"
+    assert mem_settings.masked_database_url() == "sqlite:///:memory:"
+
+    custom_db = (tmp_path / "other" / "my.db").resolve()
+    custom_settings = AppSettings(_env_file=None, database_url=f"sqlite:///{custom_db.as_posix()}")
+    assert Path(custom_settings.resolved_sqlite_path()) == custom_db
+
+
 def test_settings_rejects_invalid_database_url_or_pool_bounds() -> None:
     with pytest.raises(ValidationError):
-        AppSettings(_env_file=None, database_url="sqlite:///local.db")
+        AppSettings(_env_file=None, database_url="mysql://root:pass@127.0.0.1:3306/lucid")
 
     with pytest.raises(ValidationError):
         AppSettings(_env_file=None, db_pool_min_size=10, db_pool_max_size=2)

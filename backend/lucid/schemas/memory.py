@@ -403,6 +403,8 @@ class MemoryStatsDTO(BaseModel):
     active_episodes: int = 0
     artifacts_count: int = 0
     retrieval_mode: str = Field(default="lexical")
+    fts5_enabled: bool = False
+    sqlite_vec_enabled: bool = False
     pg_trgm_enabled: bool = False
     pgvector_enabled: bool = False
     embedding_enabled: bool = False
