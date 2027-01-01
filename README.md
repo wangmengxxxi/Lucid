@@ -47,18 +47,19 @@
 
 | 能力模块 | 当前实现 |
 | :--- | :--- |
-| **状态图对话引擎** | LangGraph `START → agent_node → tools_node → agent_node` 循环；默认 `AsyncSqliteSaver`（可选 `AsyncPostgresSaver`）持久化 Checkpoint，独立表 `lucid_messages` 保留 100% 原始历史；内置 `AgentLoopGuard`（步数上限优雅收敛、Doom-Loop 死循环拦截、连续报错熔断与 Token 预算护栏） |
+| **状态图对话引擎** | LangGraph `START → agent_node → tools_node → agent_node` 循环；默认 `AsyncSqliteSaver`（可选 `AsyncPostgresSaver`）持久化 Checkpoint，独立表 `lucid_messages` 保留 100% 原始历史 |
+| **Agent Harness 护栏与计量** | `AgentLoopGuard` 内置 4 道有界护栏（步数上限剥离工具优雅收敛、同参 Doom-Loop 纠偏/熔断、连续报错停止、真实 Token 预算控制）；`RunUsageTracker` 采集上游真实 `usage_metadata` / 缓存命中 / 估算成本，异常中断自动补齐悬空 `tool_calls` |
 | **双后端持久化底座** | 9 大仓储统一基于 `Protocol` 抽象：默认嵌入式 **SQLite**（`WAL`、`busy_timeout=10000`、写锁 + `BEGIN IMMEDIATE` 原子事务、Checkpointer 独立连接防嵌套冲突）零依赖落盘 `workspace/lucid.db`；设置 `LUCID_DATABASE_URL=postgresql://...` 即可零业务改动切至 PostgreSQL 16 |
-| **内置检索与文档工具** | 接入 DeepSeek 原生 Tool APIs（`/v1/tools/search`、`/v1/tools/fetch`、`/v1/tools/ocr`）与 Word / PDF / Markdown 读写编撰工具（PDF 内存渲染 + 中文字体子集嵌入），生成文件经 `/api/files/` 下载胶囊一键导出 |
+| **内置检索与文档工具** | 接入 DeepSeek 原生 Tool APIs（`web_search` / `web_fetch` / `ocr_document`，对应 `/v1/tools/*`）与 Word / PDF / Markdown 读写编撰工具（PDF 内存渲染 + 中文字体子集嵌入），生成文件经 `/api/files/` 下载胶囊一键导出 |
 | **后台长任务解耦** | `RunManager` 将 Agent 后台协程与 WebSocket 连接解耦，状态落盘 `lucid_runs`；支持断线重连、多会话并发、运行中插话纠偏（`steer`）、安全取消与重启自愈 |
 | **动态 DAG 编排** | 复杂任务由 `DAGPlanner` 生成 `TaskPlan`，经 Kahn 算法静态校验后由 `asyncio` 并发调度隔离上下文的 `SubagentRunner`，结果写入共享黑板并持久化 `lucid_dag_runs` |
-| **工具路由剪枝** | `ToolRouter` 根据当前查询语义与核心固定工具将多 MCP 候选池动态裁剪至 Top-K（评测中 `36 → 15` 剪枝 `-58.3%`，Recall@15 `100%`，平均延迟 `0.54ms`） |
+| **工具路由剪枝** | `ToolRouter` 根据当前查询语义与核心固定工具将多 MCP 候选池动态裁剪至 Top-K（离线 `36 → 15` 剪枝 `-58.3%`，Recall@15 `100%`，`0.54ms`；`deepseek-chat` 实测 `58/60`，闲聊与高危 `send_email` 零误触） |
 | **HITL 审批门控** | `ApprovalGuard` 按 `READ_ONLY / WRITE / EXTERNAL_SIDE_EFFECT` 分级拦截；高危操作落库 `lucid_approvals`，支持批准、改参二次校验后批准与拒绝，且并发 DAG 中同层只读分支零阻塞 |
 | **四层分层记忆** | L1 工作记忆（四级压缩 `-94%` Token）+ L2 本地 `profile.md`（全局准则）+ L3 `lucid_facts`（精确事实、版本修订与冲突裁决）+ L4 `lucid_episodes`（SQLite `FTS5` 2-gram BM25 + `sqlite-vec` cosine / PG `pg_trgm` + `pgvector` 混合检索）+ `Artifact` 大输出归档 |
 | **项目级记忆隔离** | 绑定本地文件夹后按规范化路径派生 `memory_scope`（`project:<name>_<hash>`）；对话融合 `[当前项目, global]` 并隔离其他项目，联系人自动归全局，全局 `locked=True` 事实受权威保护 |
 | **原生 MCP 与技能** | 独立连接池管理多 MCP Server（stdio / Streamable HTTP），内置 6 层沙盒防护、连续失败熔断与热重载；支持 `SKILL.md` 渐进式按需加载与 DAG 子节点显式预装 |
 | **本地工作区沙盒** | 会话级挂载本地目录，提供 `list / read / search / write` 四个工具与右侧目录树预览；基于 `Path.resolve().relative_to` 防穿越并禁读 `.env`，写入操作强制走 HITL 审批 |
-| **结构化行为审计** | 强类型 `LucidEvent` 覆盖召回、路由、压缩、模型输入、真实 Token/成本（`/api/metrics/tools`、`/api/metrics/harness`）、护栏熔断、工具入出参、DAG 与审批全链路，落盘 `lucid_audit_events` 并经递归脱敏，支持前端筛选与 JSON 导出 |
+| **结构化行为审计** | 强类型 `LucidEvent`（14 类事件，按 `run_id`/`parent_run_id`/`node_id` 串联）经异步 `EventBus`（慢消费背压丢旧帧）与递归脱敏落盘 SQLite / PG `lucid_audit_events`，提供实时回放、JSON 导出与 `/api/metrics/tools`、`/api/metrics/harness` 聚合统计 |
 | **在线模型切换 & 调度** | `LLMConfigService` 支持多组 OpenAI 兼容模型配置持久化、脱敏展示、连通测试与零重启热切换；`HeartbeatScheduler` 提供零依赖 5 段 Cron 定时唤醒与 `winotify` 系统通知 |
 | **桌面客户端封装** | Tauri 2（Rust）Windows 桌面壳：单实例唤醒、关窗最小化系统托盘、全局快捷键（`Alt+Space` / `Ctrl+Shift+L`），启动自动探活并无窗口托管本地 Python 后端（零 PostgreSQL 依赖） |
 

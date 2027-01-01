@@ -40,209 +40,210 @@
   <!-- Header -->
   <rect x="36" y="24" width="1368" height="62" rx="14" fill="#0F172A"/>
   <text x="64" y="53" class="f-sans" font-size="21" font-weight="700" fill="#F8FAFC">Lucid 系统架构总览</text>
-  <text x="64" y="74" class="f-sans" font-size="12.5" fill="#94A3B8">本地可观测 Multi-Agent 运行时 · LangGraph + 动态 DAG + HITL 状态机 + 6 层 MCP 沙盒 + PostgreSQL 16 四层记忆</text>
+  <text x="64" y="74" class="f-sans" font-size="12.5" fill="#94A3B8">可观测多 Agent 任务编排系统（Agent Harness）· LangGraph + 动态 DAG + 有界护栏 + HITL + SQLite 默认 / PG16 双后端</text>
   <!-- Right tech pills -->
-  <rect x="1028" y="40" width="112" height="28" rx="14" fill="#1E293B" stroke="#334155" stroke-width="1"/>
-  <text x="1084" y="58" text-anchor="middle" class="f-mono" font-size="11.5" fill="#E2E8F0">Python 3.11+</text>
-  <rect x="1150" y="40" width="118" height="28" rx="14" fill="#1E293B" stroke="#334155" stroke-width="1"/>
-  <text x="1209" y="58" text-anchor="middle" class="f-mono" font-size="11.5" fill="#E2E8F0">PostgreSQL 16</text>
-  <rect x="1278" y="40" width="108" height="28" rx="14" fill="#1E293B" stroke="#334155" stroke-width="1"/>
-  <text x="1332" y="58" text-anchor="middle" class="f-mono" font-size="11.5" fill="#E2E8F0">Tauri 2 / Rust</text>
+  <rect x="1024" y="40" width="110" height="28" rx="14" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+  <text x="1079" y="58" text-anchor="middle" class="f-mono" font-size="11.5" fill="#E2E8F0">Python 3.11+</text>
+  <rect x="1144" y="40" width="126" height="28" rx="14" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+  <text x="1207" y="58" text-anchor="middle" class="f-mono" font-size="11.5" fill="#E2E8F0">SQLite / PG16</text>
+  <rect x="1280" y="40" width="106" height="28" rx="14" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+  <text x="1333" y="58" text-anchor="middle" class="f-mono" font-size="11.5" fill="#E2E8F0">Tauri 2 / Rust</text>
 
   <!-- ==================== LAYER 1: CLIENT ==================== -->
   <g filter="url(#layerShadow)">
-    <rect x="36" y="106" width="1368" height="110" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+    <rect x="36" y="106" width="1368" height="106" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
   </g>
-  <rect x="36" y="106" width="144" height="110" rx="14" fill="#1E293B"/>
-  <rect x="166" y="106" width="14" height="110" fill="#1E293B"/>
-  <text x="108" y="154" text-anchor="middle" class="f-sans" font-size="14.5" font-weight="700" fill="#F8FAFC">客户端交互层</text>
-  <text x="108" y="176" text-anchor="middle" class="f-mono" font-size="11" fill="#94A3B8">Client Layer</text>
+  <rect x="36" y="106" width="144" height="106" rx="14" fill="#1E293B"/>
+  <rect x="166" y="106" width="14" height="106" fill="#1E293B"/>
+  <text x="108" y="152" text-anchor="middle" class="f-sans" font-size="14.5" font-weight="700" fill="#F8FAFC">客户端交互层</text>
+  <text x="108" y="174" text-anchor="middle" class="f-mono" font-size="11" fill="#94A3B8">Client Layer</text>
 
   <!-- Client Card 1: Web UI -->
   <g filter="url(#cardShadow)">
-    <rect x="200" y="120" width="760" height="82" rx="11" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+    <rect x="200" y="119" width="760" height="80" rx="11" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
   </g>
-  <text x="220" y="145" class="f-sans" font-size="14.5" font-weight="700" fill="#0F172A">Web 控制台（React 19 + TypeScript + Zustand + Vite）</text>
-  <text x="220" y="168" class="f-sans" font-size="12.5" fill="#475569">• 文件夹项目工作区与组内多会话   • 内联执行摘要条与右侧审计台（轨迹 / DAG 缩放全屏 / 记忆 / 证据 / 文件）</text>
-  <text x="220" y="189" class="f-sans" font-size="12.5" fill="#475569">• 内嵌表单式 HITL 审批卡片（可改参） • 在线热管理：LLM 模型切换 / MCP 服务 / SKILL.md / 四层记忆与冲突裁决</text>
+  <text x="220" y="143" class="f-sans" font-size="14.5" font-weight="700" fill="#0F172A">Web 控制台（React 19 + TypeScript + Zustand + Vite）</text>
+  <text x="220" y="166" class="f-sans" font-size="12.2" fill="#475569">• 文件夹项目工作区与组内多会话   • 透明审计摘要胶囊（Token / 护栏熔断 / 耗时）与右侧审计台（轨迹 / DAG / 证据）</text>
+  <text x="220" y="187" class="f-sans" font-size="12.2" fill="#475569">• 表单式 HITL 审批 + 文档下载胶囊（PDF/Word/MD） • 在线热管理：LLM 切换 / MCP / SKILL.md / 四层记忆冲突裁决</text>
 
   <!-- Client Card 2: Tauri 2 -->
   <g filter="url(#cardShadow)">
-    <rect x="984" y="120" width="400" height="82" rx="11" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+    <rect x="984" y="119" width="400" height="80" rx="11" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
   </g>
-  <text x="1004" y="145" class="f-sans" font-size="14.5" font-weight="700" fill="#0F172A">Tauri 2（Rust）Windows 桌面壳</text>
-  <text x="1004" y="168" class="f-sans" font-size="12.5" fill="#475569">• 单实例唤醒 / 系统托盘常驻 / 全局热键 Alt+Space</text>
-  <text x="1004" y="189" class="f-sans" font-size="12.5" fill="#475569">• 启动自动探活并无窗口托管本地 Python 后端进程</text>
+  <text x="1004" y="143" class="f-sans" font-size="14.5" font-weight="700" fill="#0F172A">Tauri 2（Rust）Windows 桌面壳</text>
+  <text x="1004" y="166" class="f-sans" font-size="12.2" fill="#475569">• 单实例唤醒 / 系统托盘常驻 / 全局热键 Alt+Space</text>
+  <text x="1004" y="187" class="f-sans" font-size="12.2" fill="#475569">• 无黑框托管本地 Python 后端（默认 SQLite 零 PG 依赖）</text>
 
   <!-- Arrow Client <-> App -->
-  <line x1="580" y1="216" x2="580" y2="246" stroke="#475569" stroke-width="1.8" marker-start="url(#arrDark)" marker-end="url(#arrDark)"/>
-  <rect x="592" y="220" width="234" height="22" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
-  <text x="709" y="235" text-anchor="middle" class="f-mono" font-size="11" fill="#334155">HTTP REST / WebSocket 事件流</text>
-  <line x1="1184" y1="216" x2="1184" y2="246" stroke="#475569" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrDark)"/>
-  <text x="1200" y="235" class="f-sans" font-size="11" fill="#64748B">生命周期托管 &amp; 探活</text>
+  <line x1="580" y1="212" x2="580" y2="242" stroke="#475569" stroke-width="1.8" marker-start="url(#arrDark)" marker-end="url(#arrDark)"/>
+  <rect x="592" y="216" width="234" height="22" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="709" y="231" text-anchor="middle" class="f-mono" font-size="11" fill="#334155">HTTP REST / WebSocket 事件流</text>
+  <line x1="1184" y1="212" x2="1184" y2="242" stroke="#475569" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrDark)"/>
+  <text x="1200" y="231" class="f-sans" font-size="11" fill="#64748B">生命周期托管 &amp; 探活</text>
 
   <!-- ==================== LAYER 2: APP & RUNTIME SERVICE ==================== -->
   <g filter="url(#layerShadow)">
-    <rect x="36" y="250" width="1368" height="114" rx="14" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.5"/>
+    <rect x="36" y="246" width="1368" height="110" rx="14" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.5"/>
   </g>
-  <rect x="36" y="250" width="144" height="114" rx="14" fill="#4338CA"/>
-  <rect x="166" y="250" width="14" height="114" fill="#4338CA"/>
-  <text x="108" y="300" text-anchor="middle" class="f-sans" font-size="14.5" font-weight="700" fill="#FFFFFF">应用与任务层</text>
-  <text x="108" y="322" text-anchor="middle" class="f-mono" font-size="11" fill="#C7D2FE">FastAPI Service</text>
+  <rect x="36" y="246" width="144" height="110" rx="14" fill="#4338CA"/>
+  <rect x="166" y="246" width="14" height="110" fill="#4338CA"/>
+  <text x="108" y="294" text-anchor="middle" class="f-sans" font-size="14.5" font-weight="700" fill="#FFFFFF">应用与任务层</text>
+  <text x="108" y="316" text-anchor="middle" class="f-mono" font-size="11" fill="#C7D2FE">FastAPI Service</text>
 
   <!-- App Card 1 -->
   <g filter="url(#cardShadow)">
-    <rect x="200" y="264" width="280" height="86" rx="11" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+    <rect x="200" y="259" width="296" height="84" rx="11" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
   </g>
-  <text x="218" y="289" class="f-sans" font-size="14" font-weight="700" fill="#1E1B4B">API 网关与边界校验</text>
-  <text x="218" y="311" class="f-sans" font-size="12" fill="#475569">• Host / Origin 防 CSWSH 与重绑定</text>
-  <text x="218" y="331" class="f-sans" font-size="12" fill="#475569">• 可选 Bearer Token &amp; 流式事件推送</text>
+  <text x="218" y="283" class="f-sans" font-size="13.8" font-weight="700" fill="#1E1B4B">API 网关与可观测指标</text>
+  <text x="218" y="305" class="f-sans" font-size="11.8" fill="#475569">• Host / Origin / 可选 Bearer Token 鉴权</text>
+  <text x="218" y="325" class="f-mono" font-size="10.8" fill="#4338CA">• /api/metrics/* · /api/files · REST/WS</text>
 
   <!-- App Card 2 -->
   <g filter="url(#cardShadow)">
-    <rect x="498" y="264" width="336" height="86" rx="11" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+    <rect x="514" y="259" width="322" height="84" rx="11" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
   </g>
-  <text x="516" y="289" class="f-sans" font-size="14" font-weight="700" fill="#1E1B4B">RunManager 后台长任务引擎</text>
-  <text x="516" y="311" class="f-sans" font-size="12" fill="#475569">• 解耦后台执行与 WS 连接，支持无损重连</text>
-  <text x="516" y="331" class="f-sans" font-size="12" fill="#475569">• 多会话并发 / 运行中插话 steer / 重启自愈</text>
+  <text x="532" y="283" class="f-sans" font-size="13.8" font-weight="700" fill="#1E1B4B">RunManager 后台长任务引擎</text>
+  <text x="532" y="305" class="f-sans" font-size="11.8" fill="#475569">• 解耦执行协程与 WS 连接，支持无损重连</text>
+  <text x="532" y="325" class="f-sans" font-size="11.8" fill="#475569">• 插话纠偏 / 悬空 tool_calls 修复 / 重启自愈</text>
 
   <!-- App Card 3 -->
   <g filter="url(#cardShadow)">
-    <rect x="852" y="264" width="276" height="86" rx="11" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+    <rect x="854" y="259" width="274" height="84" rx="11" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
   </g>
-  <text x="870" y="289" class="f-sans" font-size="14" font-weight="700" fill="#1E1B4B">HeartbeatScheduler 定时调度</text>
-  <text x="870" y="311" class="f-sans" font-size="12" fill="#475569">• 零依赖 5 段 Cron / once / interval</text>
-  <text x="870" y="331" class="f-sans" font-size="12" fill="#475569">• misfire_policy 补偿 + winotify 通知</text>
+  <text x="872" y="283" class="f-sans" font-size="13.8" font-weight="700" fill="#1E1B4B">HeartbeatScheduler 定时调度</text>
+  <text x="872" y="305" class="f-sans" font-size="11.8" fill="#475569">• 零依赖 5 段 Cron / once / interval</text>
+  <text x="872" y="325" class="f-sans" font-size="11.8" fill="#475569">• misfire_policy 补偿 + winotify 通知</text>
 
   <!-- App Card 4 -->
   <g filter="url(#cardShadow)">
-    <rect x="1146" y="264" width="238" height="86" rx="11" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+    <rect x="1146" y="259" width="238" height="84" rx="11" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
   </g>
-  <text x="1164" y="289" class="f-sans" font-size="14" font-weight="700" fill="#1E1B4B">LLMConfigService</text>
-  <text x="1164" y="311" class="f-sans" font-size="12" fill="#475569">• OpenAI 兼容多模型管理</text>
-  <text x="1164" y="331" class="f-sans" font-size="12" fill="#475569">• UI 在线热切换 &amp; 连通测试</text>
+  <text x="1164" y="283" class="f-sans" font-size="13.8" font-weight="700" fill="#1E1B4B">LLMConfigService</text>
+  <text x="1164" y="305" class="f-sans" font-size="11.8" fill="#475569">• OpenAI 兼容多模型管理</text>
+  <text x="1164" y="325" class="f-sans" font-size="11.8" fill="#475569">• UI 在线热切换 &amp; 连通测试</text>
 
   <!-- Arrow App -> Core -->
-  <line x1="666" y1="364" x2="666" y2="394" stroke="#475569" stroke-width="1.8" marker-end="url(#arrDark)"/>
-  <line x1="990" y1="364" x2="990" y2="394" stroke="#475569" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrDark)"/>
-  <text x="1002" y="384" class="f-sans" font-size="11" fill="#64748B">独立任务会话唤醒</text>
+  <line x1="666" y1="356" x2="666" y2="384" stroke="#475569" stroke-width="1.8" marker-end="url(#arrDark)"/>
+  <line x1="990" y1="356" x2="990" y2="384" stroke="#475569" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrDark)"/>
+  <text x="1002" y="375" class="f-sans" font-size="11" fill="#64748B">独立任务会话唤醒</text>
 
   <!-- ==================== LAYER 3: AGENT ORCHESTRATION CORE ==================== -->
   <g filter="url(#layerShadow)">
-    <rect x="36" y="398" width="1368" height="148" rx="14" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.5"/>
+    <rect x="36" y="388" width="1368" height="160" rx="14" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.5"/>
   </g>
-  <rect x="36" y="398" width="144" height="148" rx="14" fill="#047857"/>
-  <rect x="166" y="398" width="14" height="148" fill="#047857"/>
-  <text x="108" y="464" text-anchor="middle" class="f-sans" font-size="14.5" font-weight="700" fill="#FFFFFF">Agent 编排内核</text>
-  <text x="108" y="486" text-anchor="middle" class="f-mono" font-size="11" fill="#A7F3D0">Orchestration</text>
+  <rect x="36" y="388" width="144" height="160" rx="14" fill="#047857"/>
+  <rect x="166" y="388" width="14" height="160" fill="#047857"/>
+  <text x="108" y="458" text-anchor="middle" class="f-sans" font-size="14.5" font-weight="700" fill="#FFFFFF">Agent 编排内核</text>
+  <text x="108" y="480" text-anchor="middle" class="f-mono" font-size="11" fill="#A7F3D0">Agent Harness</text>
 
-  <!-- Core Left: LangGraph Main Brain -->
+  <!-- Core Left: LangGraph Main Brain + AgentLoopGuard -->
   <g filter="url(#cardShadow)">
-    <rect x="200" y="412" width="538" height="120" rx="12" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1.3"/>
+    <rect x="200" y="401" width="540" height="134" rx="12" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1.3"/>
   </g>
-  <text x="220" y="438" class="f-sans" font-size="15" font-weight="700" fill="#064E3B">LangGraph 主对话状态机（单 Agent ReAct 回路）</text>
-  <text x="220" y="462" class="f-sans" font-size="12.5" fill="#334155">1. 前置意图门控记忆召回：融合 [项目记忆 + 全局]，寒暄 0 误召回</text>
-  <text x="220" y="483" class="f-sans" font-size="12.5" fill="#334155">2. 四级上下文压缩管线：L0 Artifact → L1 工具折叠 → L2 摘要 → L3 硬截断（-94% Token）</text>
-  <text x="220" y="504" class="f-sans" font-size="12.5" fill="#334155">3. ToolRouter 高负载动态剪枝：36 → 15 Top-K 语义路由（Recall@15 = 100%, 0.5ms）</text>
-  <text x="220" y="523" class="f-mono" font-size="11" fill="#059669">START → agent_node → tools_node → agent_node → END  |  RunEventRecorder 全程埋点</text>
+  <text x="218" y="425" class="f-sans" font-size="14.5" font-weight="700" fill="#064E3B">LangGraph 主状态机 + AgentLoopGuard（有界护栏）</text>
+  <text x="218" y="448" class="f-sans" font-size="12" fill="#334155">1. 前置意图门控召回：融合 [项目 + 全局]，寒暄 0 误召回</text>
+  <text x="218" y="468" class="f-sans" font-size="12" fill="#334155">2. 四级上下文压缩：L0 Artifact → L1 折叠 → L2 摘要 → L3 硬截断（-94%）</text>
+  <text x="218" y="488" class="f-sans" font-size="12" fill="#334155">3. ToolRouter 动态剪枝：36 → 15 Top-K 路由（Recall@15 100%, 0.54ms）</text>
+  <text x="218" y="508" class="f-sans" font-size="12" fill="#334155">4. 有界护栏与真实计量：步数收敛 / Doom-Loop / 连续错 / Token 预算</text>
+  <text x="218" y="527" class="f-mono" font-size="10.8" fill="#059669">RunEventRecorder + 慢消费背压丢旧帧 EventBus  |  14 类强类型 LucidEvent</text>
 
   <!-- Escalation arrow between Main Brain and Dynamic DAG -->
-  <line x1="738" y1="472" x2="836" y2="472" stroke="#059669" stroke-width="2.2" marker-end="url(#arrEmerald)"/>
-  <rect x="744" y="446" width="88" height="20" rx="6" fill="#D1FAE5"/>
-  <text x="788" y="460" text-anchor="middle" class="f-sans" font-size="11" font-weight="700" fill="#065F46">自动升维</text>
-  <text x="788" y="490" text-anchor="middle" class="f-mono" font-size="10" fill="#047857">delegate_dag</text>
+  <line x1="740" y1="468" x2="836" y2="468" stroke="#059669" stroke-width="2.2" marker-end="url(#arrEmerald)"/>
+  <rect x="746" y="442" width="84" height="20" rx="6" fill="#D1FAE5"/>
+  <text x="788" y="456" text-anchor="middle" class="f-sans" font-size="11" font-weight="700" fill="#065F46">自动升维</text>
+  <text x="788" y="486" text-anchor="middle" class="f-mono" font-size="10" fill="#047857">delegate_dag</text>
 
   <!-- Core Right: Dynamic DAG Engine -->
   <g filter="url(#cardShadow)">
-    <rect x="842" y="412" width="542" height="120" rx="12" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1.3"/>
+    <rect x="842" y="401" width="542" height="134" rx="12" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1.3"/>
   </g>
-  <text x="862" y="438" class="f-sans" font-size="15" font-weight="700" fill="#064E3B">动态 DAG 多 Agent 并发编排器（DAGOrchestrator）</text>
-  <text x="862" y="462" class="f-sans" font-size="12.5" fill="#334155">• DAGPlanner + Kahn 静态校验：阻断环路、超深/超限及幻觉 depends_on / input_refs</text>
-  <text x="862" y="483" class="f-sans" font-size="12.5" fill="#334155">• asyncio 事件驱动并发 SubagentRunner：隔离上下文、最小权限白名单、多 Skill 预装</text>
-  <text x="862" y="504" class="f-sans" font-size="12.5" fill="#334155">• 共享黑板与节点级断点续跑：无 eval 条件跳过 / 有界 Replan / 崩溃恢复 0 重跑已完成节点</text>
-  <text x="862" y="523" class="f-mono" font-size="11" fill="#059669">透传 memory_scope &amp; workspace_path  |  扇出加速 2.53x · 断点续跑提速 8.2x</text>
+  <text x="862" y="425" class="f-sans" font-size="14.5" font-weight="700" fill="#064E3B">动态 DAG 多 Agent 并发编排器（DAGOrchestrator）</text>
+  <text x="862" y="450" class="f-sans" font-size="12" fill="#334155">• DAGPlanner + Kahn 静态校验：阻断环路、超限及幻觉 depends_on / input_refs</text>
+  <text x="862" y="472" class="f-sans" font-size="12" fill="#334155">• asyncio 并发 SubagentRunner：独立上下文、最小权限白名单、多 Skill 预装</text>
+  <text x="862" y="494" class="f-sans" font-size="12" fill="#334155">• 共享黑板与节点级断点续跑：无 eval 条件跳过 / 有界 Replan / 0 重跑恢复</text>
+  <text x="862" y="518" class="f-mono" font-size="10.8" fill="#059669">透传 memory_scope &amp; workspace_path  |  扇出加速 2.53× · 续跑提速 8.20×</text>
 
   <!-- Arrows Core -> Guard/Sandbox -->
-  <line x1="468" y1="546" x2="468" y2="576" stroke="#D97706" stroke-width="1.8" marker-end="url(#arrAmber)"/>
-  <line x1="1112" y1="546" x2="1112" y2="576" stroke="#D97706" stroke-width="1.8" marker-end="url(#arrAmber)"/>
-  <text x="480" y="566" class="f-sans" font-size="11" fill="#B45309">统一工具调用与风险拦截</text>
-  <text x="1124" y="566" class="f-sans" font-size="11" fill="#B45309">节点级白名单工具调用（只读不阻塞）</text>
+  <line x1="468" y1="548" x2="468" y2="578" stroke="#D97706" stroke-width="1.8" marker-end="url(#arrAmber)"/>
+  <line x1="1112" y1="548" x2="1112" y2="578" stroke="#D97706" stroke-width="1.8" marker-end="url(#arrAmber)"/>
+  <text x="480" y="568" class="f-sans" font-size="11" fill="#B45309">统一工具调用与风险拦截</text>
+  <text x="1124" y="568" class="f-sans" font-size="11" fill="#B45309">节点级白名单工具调用（只读不阻塞）</text>
 
-  <!-- ==================== LAYER 4: HITL GUARD & 6-LAYER SANDBOX ==================== -->
+  <!-- ==================== LAYER 4: HITL GUARD, BUILTINS & SANDBOX ==================== -->
   <g filter="url(#layerShadow)">
-    <rect x="36" y="580" width="1368" height="122" rx="14" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.5"/>
+    <rect x="36" y="582" width="1368" height="122" rx="14" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.5"/>
   </g>
-  <rect x="36" y="580" width="144" height="122" rx="14" fill="#B45309"/>
-  <rect x="166" y="580" width="14" height="122" fill="#B45309"/>
-  <text x="108" y="633" text-anchor="middle" class="f-sans" font-size="14.5" font-weight="700" fill="#FFFFFF">安全与能力边界</text>
-  <text x="108" y="655" text-anchor="middle" class="f-mono" font-size="11" fill="#FDE68A">HITL &amp; Sandbox</text>
+  <rect x="36" y="582" width="144" height="122" rx="14" fill="#B45309"/>
+  <rect x="166" y="582" width="14" height="122" fill="#B45309"/>
+  <text x="108" y="635" text-anchor="middle" class="f-sans" font-size="14.5" font-weight="700" fill="#FFFFFF">安全与能力边界</text>
+  <text x="108" y="657" text-anchor="middle" class="f-mono" font-size="11" fill="#FDE68A">Tools &amp; Sandbox</text>
 
-  <!-- Sandbox Card 1: ApprovalGuard -->
+  <!-- Card 1: ApprovalGuard -->
   <g filter="url(#cardShadow)">
-    <rect x="200" y="594" width="320" height="94" rx="11" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1.2"/>
+    <rect x="200" y="596" width="286" height="94" rx="11" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1.2"/>
   </g>
-  <text x="218" y="618" class="f-sans" font-size="14" font-weight="700" fill="#78350F">ApprovalGuard（HITL 门控）</text>
-  <text x="218" y="639" class="f-sans" font-size="12" fill="#475569">• 只读自动放行，写/外发挂起确认</text>
-  <text x="218" y="658" class="f-sans" font-size="12" fill="#475569">• 改参 Pydantic 二次校验 + 原子抢占</text>
-  <text x="218" y="677" class="f-sans" font-size="12" fill="#475569">• 按作用域联动挂载记忆冲突警示</text>
+  <text x="216" y="620" class="f-sans" font-size="13.8" font-weight="700" fill="#78350F">ApprovalGuard（HITL 门控）</text>
+  <text x="216" y="641" class="f-sans" font-size="11.8" fill="#475569">• 只读放行，写/外发非阻塞挂起</text>
+  <text x="216" y="660" class="f-sans" font-size="11.8" fill="#475569">• 改参 Pydantic 校验 + 原子抢占</text>
+  <text x="216" y="679" class="f-sans" font-size="11.8" fill="#475569">• 按作用域联动挂载记忆冲突警示</text>
 
-  <!-- Sandbox Card 2: Native MCP -->
+  <!-- Card 2: Native MCP -->
   <g filter="url(#cardShadow)">
-    <rect x="536" y="594" width="324" height="94" rx="11" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1.2"/>
+    <rect x="502" y="596" width="300" height="94" rx="11" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1.2"/>
   </g>
-  <text x="554" y="618" class="f-sans" font-size="14" font-weight="700" fill="#78350F">原生 MCP 管理器与沙盒</text>
-  <text x="554" y="639" class="f-sans" font-size="12" fill="#475569">• 禁启 Shell / 阻断宿主密钥占位符插值</text>
-  <text x="554" y="658" class="f-sans" font-size="12" fill="#475569">• 子进程 Env 白名单清洗 / SSRF 防护</text>
-  <text x="554" y="677" class="f-sans" font-size="12" fill="#475569">• 故障熔断、热重载（搜索/邮件/代码等）</text>
+  <text x="518" y="620" class="f-sans" font-size="13.8" font-weight="700" fill="#78350F">原生 MCP 管理器与 6 层沙盒</text>
+  <text x="518" y="641" class="f-sans" font-size="11.8" fill="#475569">• 禁启 Shell / 阻断宿主密钥插值</text>
+  <text x="518" y="660" class="f-sans" font-size="11.8" fill="#475569">• Env 白名单清洗 / SSRF 防护</text>
+  <text x="518" y="679" class="f-sans" font-size="11.8" fill="#475569">• 故障熔断、热重载（邮件/代码等）</text>
 
-  <!-- Sandbox Card 3: Workspace Tools -->
+  <!-- Card 3: Builtin DeepSeek / Document / Workspace -->
   <g filter="url(#cardShadow)">
-    <rect x="876" y="594" width="260" height="94" rx="11" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1.2"/>
+    <rect x="818" y="596" width="330" height="94" rx="11" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1.2"/>
   </g>
-  <text x="894" y="618" class="f-sans" font-size="14" font-weight="700" fill="#78350F">本地工作区沙盒工具</text>
-  <text x="894" y="639" class="f-sans" font-size="12" fill="#475569">• list / read / search / write</text>
-  <text x="894" y="658" class="f-sans" font-size="12" fill="#475569">• relative_to 防穿越 &amp; 禁读 .env</text>
-  <text x="894" y="677" class="f-sans" font-size="12" fill="#475569">• 写入操作强制经 HITL 审批落盘</text>
+  <text x="834" y="620" class="f-sans" font-size="13.8" font-weight="700" fill="#78350F">内置工具（检索 / 文档 / 工作区）</text>
+  <text x="834" y="641" class="f-sans" font-size="11.8" fill="#475569">• DeepSeek API：search / fetch / ocr</text>
+  <text x="834" y="660" class="f-sans" font-size="11.8" fill="#475569">• Word / PDF / MD 读写（中文字体嵌入）</text>
+  <text x="834" y="679" class="f-sans" font-size="11.8" fill="#475569">• 工作区防穿越 &amp; 禁读 .env，写走审批</text>
 
-  <!-- Sandbox Card 4: Skills -->
+  <!-- Card 4: Skills -->
   <g filter="url(#cardShadow)">
-    <rect x="1152" y="594" width="232" height="94" rx="11" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1.2"/>
+    <rect x="1164" y="596" width="220" height="94" rx="11" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1.2"/>
   </g>
-  <text x="1170" y="618" class="f-sans" font-size="14" font-weight="700" fill="#78350F">渐进式 Skill 注册中心</text>
-  <text x="1170" y="639" class="f-sans" font-size="12" fill="#475569">• SKILL.md 声明与热扫描</text>
-  <text x="1170" y="658" class="f-sans" font-size="12" fill="#475569">• 主脑按需加载省上下文</text>
-  <text x="1170" y="677" class="f-sans" font-size="12" fill="#475569">• DAG 子节点支持多 Skill 预装</text>
+  <text x="1180" y="620" class="f-sans" font-size="13.8" font-weight="700" fill="#78350F">渐进式 Skill 注册中心</text>
+  <text x="1180" y="641" class="f-sans" font-size="11.8" fill="#475569">• SKILL.md 声明与热扫描</text>
+  <text x="1180" y="660" class="f-sans" font-size="11.8" fill="#475569">• 主脑按需加载省上下文</text>
+  <text x="1180" y="679" class="f-sans" font-size="11.8" fill="#475569">• DAG 子节点支持多 Skill</text>
 
   <!-- Arrows Sandbox -> Storage -->
-  <line x1="500" y1="702" x2="500" y2="732" stroke="#2563EB" stroke-width="1.8" marker-start="url(#arrBlue)" marker-end="url(#arrBlue)"/>
-  <line x1="1084" y1="702" x2="1084" y2="732" stroke="#2563EB" stroke-width="1.8" marker-start="url(#arrBlue)" marker-end="url(#arrBlue)"/>
-  <text x="514" y="722" class="f-sans" font-size="11" fill="#1D4ED8">状态机持久化 / 审计事件落盘（递归脱敏）</text>
-  <text x="1098" y="722" class="f-sans" font-size="11" fill="#1D4ED8">分层记忆读写 / 项目作用域检索 / Artifact 归档</text>
+  <line x1="500" y1="704" x2="500" y2="734" stroke="#2563EB" stroke-width="1.8" marker-start="url(#arrBlue)" marker-end="url(#arrBlue)"/>
+  <line x1="1084" y1="704" x2="1084" y2="734" stroke="#2563EB" stroke-width="1.8" marker-start="url(#arrBlue)" marker-end="url(#arrBlue)"/>
+  <text x="514" y="724" class="f-sans" font-size="11" fill="#1D4ED8">状态机持久化 / 审计事件落盘（递归脱敏）</text>
+  <text x="1098" y="724" class="f-sans" font-size="11" fill="#1D4ED8">分层记忆读写 / 项目作用域检索 / Artifact 归档</text>
 
-  <!-- ==================== LAYER 5: STORAGE & 4-LAYER MEMORY ==================== -->
+  <!-- ==================== LAYER 5: DUAL-BACKEND STORAGE & 4-LAYER MEMORY ==================== -->
   <g filter="url(#layerShadow)">
-    <rect x="36" y="736" width="1368" height="140" rx="14" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5"/>
+    <rect x="36" y="738" width="1368" height="138" rx="14" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5"/>
   </g>
-  <rect x="36" y="736" width="144" height="140" rx="14" fill="#1D4ED8"/>
-  <rect x="166" y="736" width="14" height="140" fill="#1D4ED8"/>
-  <text x="108" y="798" text-anchor="middle" class="f-sans" font-size="14.5" font-weight="700" fill="#FFFFFF">持久化与记忆层</text>
-  <text x="108" y="820" text-anchor="middle" class="f-mono" font-size="11" fill="#BFDBFE">PG16 &amp; Memory</text>
+  <rect x="36" y="738" width="144" height="138" rx="14" fill="#1D4ED8"/>
+  <rect x="166" y="738" width="14" height="138" fill="#1D4ED8"/>
+  <text x="108" y="799" text-anchor="middle" class="f-sans" font-size="14.5" font-weight="700" fill="#FFFFFF">持久化与记忆层</text>
+  <text x="108" y="821" text-anchor="middle" class="f-mono" font-size="11" fill="#BFDBFE">SQLite | PG16</text>
 
-  <!-- Storage Card 1: PostgreSQL 16 Operational Tables -->
+  <!-- Storage Card 1: Dual-Backend Operational Tables -->
   <g filter="url(#cardShadow)">
-    <rect x="200" y="750" width="528" height="112" rx="11" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.2"/>
+    <rect x="200" y="752" width="548" height="110" rx="11" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.2"/>
   </g>
-  <text x="220" y="775" class="f-sans" font-size="14.5" font-weight="700" fill="#1E3A8A">PostgreSQL 16 运行时持久化与审计表（psycopg3）</text>
-  <text x="220" y="798" class="f-mono" font-size="11.5" fill="#334155">• AsyncPostgresSaver (Checkpoints)  ·  lucid_sessions / lucid_messages</text>
-  <text x="220" y="819" class="f-mono" font-size="11.5" fill="#334155">• lucid_runs (长任务) · lucid_dag_runs (DAG快照) · lucid_approvals (HITL)</text>
-  <text x="220" y="840" class="f-mono" font-size="11.5" fill="#334155">• lucid_audit_events (全链路审计事件) · lucid_scheduled_tasks (定时任务)</text>
+  <text x="218" y="776" class="f-sans" font-size="14" font-weight="700" fill="#1E3A8A">双后端持久化与审计表（SQLite 默认 / PG16 可选）</text>
+  <text x="218" y="799" class="f-mono" font-size="11.2" fill="#334155">• Protocol 9 大仓储：sqlite:// (lucid.db) ↔ postgresql://</text>
+  <text x="218" y="820" class="f-mono" font-size="11.2" fill="#334155">• WAL + 独立连接 Checkpointer · sessions / messages / runs</text>
+  <text x="218" y="841" class="f-mono" font-size="11.2" fill="#334155">• dag_runs · approvals (BEGIN IMMEDIATE 抢占) · audit_events</text>
 
   <!-- Storage Card 2: 4-Layer Memory & Artifacts -->
   <g filter="url(#cardShadow)">
-    <rect x="746" y="750" width="638" height="112" rx="11" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.2"/>
+    <rect x="766" y="752" width="618" height="110" rx="11" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.2"/>
   </g>
-  <text x="766" y="775" class="f-sans" font-size="14.5" font-weight="700" fill="#1E3A8A">四层可审计记忆引擎 &amp; 项目级隔离（pg_trgm + pgvector + 本地 Markdown）</text>
-  <text x="766" y="798" class="f-sans" font-size="12" fill="#334155">• L2 核心画像（profile.md，全局常驻最高准则）  ·  凭据写入硬拦截（API Key / 私钥 / DSN）</text>
-  <text x="766" y="819" class="f-sans" font-size="12" fill="#334155">• L3 精确事实（lucid_facts）：项目 memory_scope 隔离 + 全局融合、锁定保护、跨键/L2 冲突裁决与体检</text>
-  <text x="766" y="840" class="f-sans" font-size="12" fill="#334155">• L4 情景与引用（lucid_episodes + artifacts/）：RRF 混合检索、多跳演进链、大输出按行读取/搜词</text>
+  <text x="784" y="776" class="f-sans" font-size="14" font-weight="700" fill="#1E3A8A">四层记忆引擎（FTS5 + sqlite-vec cosine | PG 扩展）</text>
+  <text x="784" y="799" class="f-sans" font-size="11.8" fill="#334155">• L2 核心画像（profile.md，全局常驻）· 凭据写入硬拦截（Key / 私钥 / DSN）</text>
+  <text x="784" y="820" class="f-sans" font-size="11.8" fill="#334155">• L3 精确事实（lucid_facts）：memory_scope 隔离、锁定保护、冲突裁决与体检</text>
+  <text x="784" y="841" class="f-sans" font-size="11.8" fill="#334155">• L4 情景与引用（lucid_episodes + artifacts/）：混合检索、多跳演进、降级补扫</text>
 </svg>
